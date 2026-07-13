@@ -57,10 +57,43 @@ def is_valid_youtube_url(url: str) -> bool:
     return bool(url) and bool(_YOUTUBE_RE.search(url.strip()))
 
 
-def download_youtube_video(url: str, dst_dir: str, max_height: int, progress_cb=None) -> str:
+def _is_bot_block(msg: str) -> bool:
+    """봇 확인/로그인 요구성 차단 메시지 여부."""
+    m = msg.lower()
+    return (
+        "sign in to confirm" in m
+        or "confirm you" in m
+        or "not a bot" in m
+        or "bot" in m
+    )
+
+
+def _resolve_downloaded_path(dst_dir: str, prepared: str) -> str:
+    """prepare_filename 결과와 실제 파일이 다를 수 있어 실제 파일을 탐색."""
+    if os.path.exists(prepared):
+        return prepared
+    candidates = [
+        os.path.join(dst_dir, f)
+        for f in os.listdir(dst_dir)
+        if f.startswith("yt_video.") and not f.endswith(".part")
+    ]
+    if not candidates:
+        raise RuntimeError("다운로드된 영상 파일을 찾을 수 없습니다.")
+    return max(candidates, key=os.path.getsize)
+
+
+def download_youtube_video(
+    url: str,
+    dst_dir: str,
+    max_height: int,
+    progress_cb=None,
+    cookiefile: str | None = None,
+    cookiesfrombrowser: str | None = None,
+) -> str:
     """yt-dlp로 유튜브 영상을 다운로드하고 저장된 파일 경로를 반환.
 
     악보 프레임 추출용이므로 오디오는 생략하고 해상도 상한을 두어 빠르게 받는다.
+    봇 확인 차단 시 여러 player_client로 자동 재시도한다.
     """
     import yt_dlp
 
@@ -75,15 +108,14 @@ def download_youtube_video(url: str, dst_dir: str, max_height: int, progress_cb=
         elif d.get("status") == "finished":
             progress_cb(1.0, "finished")
 
-    outtmpl = os.path.join(dst_dir, "yt_video.%(ext)s")
-    ydl_opts = {
+    base_opts = {
         # 오디오 불필요 → video-only 우선, 해상도 상한 적용, 폴백으로 progressive/best
         "format": (
             f"bestvideo[height<={max_height}][ext=mp4]/"
             f"bestvideo[height<={max_height}]/"
             f"best[height<={max_height}]/best"
         ),
-        "outtmpl": outtmpl,
+        "outtmpl": os.path.join(dst_dir, "yt_video.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
@@ -91,22 +123,32 @@ def download_youtube_video(url: str, dst_dir: str, max_height: int, progress_cb=
         "retries": 3,
         "socket_timeout": 30,
     }
+    if cookiefile:
+        base_opts["cookiefile"] = cookiefile
+    if cookiesfrombrowser:
+        base_opts["cookiesfrombrowser"] = (cookiesfrombrowser,)
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        path = ydl.prepare_filename(info)
+    # 봇 차단 우회를 위해 여러 player_client를 순서대로 시도
+    client_attempts = [None, ["tv"], ["ios"], ["android"], ["mweb"], ["web_safari"]]
+    last_err: Exception | None = None
 
-    # prepare_filename이 실제 확장자와 다를 수 있어 실제 파일을 탐색
-    if not os.path.exists(path):
-        candidates = [
-            os.path.join(dst_dir, f) for f in os.listdir(dst_dir)
-            if f.startswith("yt_video.")
-        ]
-        if not candidates:
-            raise RuntimeError("다운로드된 영상 파일을 찾을 수 없습니다.")
-        path = max(candidates, key=os.path.getsize)
+    for clients in client_attempts:
+        opts = dict(base_opts)
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                prepared = ydl.prepare_filename(info)
+            return _resolve_downloaded_path(dst_dir, prepared)
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            # 봇 차단일 때만 다음 client로 재시도, 그 외 오류는 즉시 전달
+            if _is_bot_block(str(e)):
+                continue
+            raise
 
-    return path
+    raise last_err if last_err else RuntimeError("영상 다운로드에 실패했습니다.")
 
 
 def extract_frames(video_path: str, interval: float) -> list[tuple[np.ndarray, float]]:
@@ -352,6 +394,9 @@ input_mode = st.sidebar.radio(
 youtube_url = ""
 uploaded_video = None
 
+cookie_file = None
+browser_cookie = None
+
 if input_mode == "YouTube 링크":
     youtube_url = st.sidebar.text_input(
         "YouTube URL",
@@ -364,6 +409,24 @@ if input_mode == "YouTube 링크":
         value=1080,
         help="악보 글자가 선명하려면 720p 이상을 권장합니다.",
     )
+
+    with st.sidebar.expander("🔑 봇 확인 차단 해결"):
+        st.caption(
+            "YouTube가 '로그인 확인(봇 확인)'으로 차단할 때 사용하세요. "
+            "쿠키를 주면 대부분 통과합니다."
+        )
+        cookie_file = st.file_uploader(
+            "cookies.txt 업로드",
+            type=["txt"],
+            key="cookie_txt",
+            help="브라우저 확장앱(Get cookies.txt LOCALLY 등)으로 내보낸 유튜브 쿠키 파일.",
+        )
+        browser_opt = st.selectbox(
+            "또는 브라우저 쿠키 자동 사용 (로컬 실행 시)",
+            ["사용 안 함", "chrome", "firefox", "edge", "brave", "safari"],
+            help="앱을 내 PC에서 직접 실행할 때만 동작합니다. 클라우드 배포 시에는 cookies.txt를 쓰세요.",
+        )
+        browser_cookie = None if browser_opt == "사용 안 함" else browser_opt
 else:
     uploaded_video = st.sidebar.file_uploader(
         "영상 파일 업로드",
@@ -417,18 +480,39 @@ if extract_btn:
                     def _on_progress(ratio, phase):
                         dl_progress.progress(ratio)
 
+                    # 업로드된 쿠키 파일을 임시 저장
+                    cookie_path = None
+                    if cookie_file is not None:
+                        cookie_path = os.path.join(tmp_dir, "cookies.txt")
+                        with open(cookie_path, "wb") as cf:
+                            cf.write(cookie_file.getvalue())
+
                     try:
                         video_path = download_youtube_video(
-                            youtube_url.strip(), tmp_dir, max_res, _on_progress
+                            youtube_url.strip(),
+                            tmp_dir,
+                            max_res,
+                            _on_progress,
+                            cookiefile=cookie_path,
+                            cookiesfrombrowser=browser_cookie,
                         )
                         size_mb = os.path.getsize(video_path) / (1024 * 1024)
                         st.write(f"다운로드 완료 ({size_mb:.1f} MB)")
                     except Exception as e:
                         msg = str(e)
-                        if "Sign in to confirm" in msg or "bot" in msg.lower():
+                        if _is_bot_block(msg):
+                            _u = youtube_url.strip()
                             st.error(
                                 "YouTube가 서버 접근을 차단했습니다(봇 확인 요구). "
-                                "'파일 업로드' 방식으로 영상을 직접 올려주세요."
+                                "아래 중 하나로 해결하세요."
+                            )
+                            st.markdown(
+                                "**해결 방법**\n"
+                                "1. 사이드바 **🔑 봇 확인 차단 해결** → `cookies.txt` 업로드 "
+                                "(브라우저 확장앱 *Get cookies.txt LOCALLY* 로 유튜브 쿠키 내보내기)\n"
+                                "2. 내 PC에서 실행 중이면 **브라우저 쿠키 자동 사용** 선택\n"
+                                f"3. 외부 다운로더로 받아서 **파일 업로드**: "
+                                f"[ytdown.to로 이 영상 열기](https://app.ytdown.to/en35/?url={_u})"
                             )
                         elif "Private video" in msg or "unavailable" in msg.lower():
                             st.error("비공개이거나 사용할 수 없는 영상입니다. 다른 링크를 사용해주세요.")
