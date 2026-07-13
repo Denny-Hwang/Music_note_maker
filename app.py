@@ -76,14 +76,17 @@ def _is_drm(msg: str) -> bool:
 def _should_retry_other_client(msg: str) -> bool:
     """다른 player_client로 재시도할 가치가 있는 오류인지.
 
-    봇 차단, DRM(다른 client는 비암호화 포맷을 줄 수도 있음),
-    포맷 미탐색은 client 전환으로 해결되는 경우가 있다.
+    봇 차단, DRM(tv 클라이언트가 일반 영상에 DRM 플래그를 잘못 붙이는
+    알려진 이슈 포함), 포맷 미탐색, 403 차단은 client 전환으로
+    해결되는 경우가 있다.
     """
     m = msg.lower()
     return (
         _is_bot_block(msg)
         or _is_drm(msg)
         or "requested format is not available" in m
+        or "http error 403" in m
+        or "fragment" in m
     )
 
 
@@ -108,11 +111,13 @@ def download_youtube_video(
     progress_cb=None,
     cookiefile: str | None = None,
     cookiesfrombrowser: str | None = None,
+    proxy: str | None = None,
 ) -> str:
     """yt-dlp로 유튜브 영상을 다운로드하고 저장된 파일 경로를 반환.
 
     악보 프레임 추출용이므로 오디오는 생략하고 해상도 상한을 두어 빠르게 받는다.
-    봇 확인 차단 시 여러 player_client로 자동 재시도한다.
+    봇 확인/오탐 DRM/403 차단 시 여러 player_client와 missing_pot 포맷으로
+    자동 재시도한다.
     """
     import yt_dlp
 
@@ -146,15 +151,28 @@ def download_youtube_video(
         base_opts["cookiefile"] = cookiefile
     if cookiesfrombrowser:
         base_opts["cookiesfrombrowser"] = (cookiesfrombrowser,)
+    if proxy:
+        base_opts["proxy"] = proxy
 
-    # 봇 차단 우회를 위해 여러 player_client를 순서대로 시도
-    client_attempts = [None, ["tv"], ["ios"], ["android"], ["mweb"], ["web_safari"]]
+    # 차단 우회를 위한 extractor_args 시도 순서
+    # - web_embedded를 tv보다 먼저: tv 클라이언트의 오탐 DRM 이슈 회피
+    # - 마지막 두 개는 PO 토큰 없이 숨겨진 포맷을 강제 사용(missing_pot)
+    ea_attempts = [
+        None,
+        {"player_client": ["web_embedded"]},
+        {"player_client": ["tv"]},
+        {"player_client": ["ios"]},
+        {"player_client": ["android"]},
+        {"player_client": ["mweb"]},
+        {"formats": ["missing_pot"]},
+        {"player_client": ["web_embedded", "tv"], "formats": ["missing_pot"]},
+    ]
     last_err: Exception | None = None
 
-    for clients in client_attempts:
+    for ea in ea_attempts:
         opts = dict(base_opts)
-        if clients:
-            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        if ea:
+            opts["extractor_args"] = {"youtube": ea}
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
@@ -413,8 +431,18 @@ input_mode = st.sidebar.radio(
 youtube_url = ""
 uploaded_video = None
 
+def _default_proxy() -> str:
+    """secrets 또는 환경변수에 설정된 프록시 URL."""
+    try:
+        p = st.secrets.get("YTDLP_PROXY", "")
+    except Exception:
+        p = ""
+    return p or os.environ.get("YTDLP_PROXY", "")
+
+
 cookie_file = None
 browser_cookie = None
+proxy_url = ""
 
 if input_mode == "YouTube 링크":
     youtube_url = st.sidebar.text_input(
@@ -427,6 +455,16 @@ if input_mode == "YouTube 링크":
         options=[480, 720, 1080, 1440, 2160],
         value=1080,
         help="악보 글자가 선명하려면 720p 이상을 권장합니다.",
+    )
+
+    _ytdown_url = (
+        f"https://app.ytdown.to/en35/?url={youtube_url.strip()}"
+        if youtube_url.strip()
+        else "https://app.ytdown.to/en35/"
+    )
+    st.sidebar.caption(
+        f"💡 다운로드가 계속 실패하면 [ytdown.to에서 직접 받기]({_ytdown_url}) → "
+        "받은 파일을 **파일 업로드**로 올려주세요."
     )
 
     with st.sidebar.expander("🔑 봇 확인 차단 해결"):
@@ -446,6 +484,17 @@ if input_mode == "YouTube 링크":
             help="앱을 내 PC에서 직접 실행할 때만 동작합니다. 클라우드 배포 시에는 cookies.txt를 쓰세요.",
         )
         browser_cookie = None if browser_opt == "사용 안 함" else browser_opt
+
+        proxy_url = st.text_input(
+            "프록시 URL (서비스 운영용)",
+            value=_default_proxy(),
+            placeholder="http://user:pass@host:port",
+            help=(
+                "residential 프록시를 쓰면 서버 IP 차단이 사라져 쿠키 없이도 안정 동작합니다. "
+                "secrets.toml에 YTDLP_PROXY로 설정하면 자동 적용됩니다. "
+                "http://, https://, socks5:// 지원."
+            ),
+        )
 else:
     uploaded_video = st.sidebar.file_uploader(
         "영상 파일 업로드",
@@ -514,6 +563,7 @@ if extract_btn:
                             _on_progress,
                             cookiefile=cookie_path,
                             cookiesfrombrowser=browser_cookie,
+                            proxy=proxy_url.strip() or None,
                         )
                         size_mb = os.path.getsize(video_path) / (1024 * 1024)
                         st.write(f"다운로드 완료 ({size_mb:.1f} MB)")
@@ -527,10 +577,13 @@ if extract_btn:
                             )
                             st.markdown(
                                 "**해결 방법**\n"
-                                "1. 사이드바 **🔑 봇 확인 차단 해결** → `cookies.txt` 업로드 "
+                                "1. **프록시 사용 (서비스 운영이 목적이면 이것)** — 사이드바 "
+                                "**🔑 봇 확인 차단 해결 → 프록시 URL**에 residential 프록시를 넣으세요. "
+                                "서버 IP 차단이 근본 원인이라 프록시가 가장 확실합니다.\n"
+                                "2. 사이드바에서 `cookies.txt` 업로드 "
                                 "(브라우저 확장앱 *Get cookies.txt LOCALLY* 로 유튜브 쿠키 내보내기)\n"
-                                "2. 내 PC에서 실행 중이면 **브라우저 쿠키 자동 사용** 선택\n"
-                                f"3. 외부 다운로더로 받아서 **파일 업로드**: "
+                                "3. 내 PC에서 실행 중이면 **브라우저 쿠키 자동 사용** 선택\n"
+                                f"4. 외부 다운로더로 받아서 **파일 업로드**: "
                                 f"[ytdown.to로 이 영상 열기](https://app.ytdown.to/en35/?url={_u})"
                             )
                         elif _is_drm(msg):
@@ -538,10 +591,14 @@ if extract_btn:
                                 "🔒 DRM으로 보호된 영상입니다. "
                                 "이런 영상은 어떤 다운로더로도 받을 수 없습니다."
                             )
+                            _u = youtube_url.strip()
                             st.markdown(
                                 "YouTube 영화·렌탈·일부 공식 프리미엄 콘텐츠는 스트림이 암호화되어 "
-                                "다운로드가 원천 차단됩니다.\n\n"
+                                "다운로드가 원천 차단됩니다. 단, 일반 영상인데 이 오류가 나왔다면 "
+                                "오탐일 수 있습니다.\n\n"
                                 "**대안**\n"
+                                f"- 외부 다운로더로 시도: [ytdown.to로 이 영상 열기](https://app.ytdown.to/en35/?url={_u}) "
+                                "→ 받아지면 **파일 업로드**로 올려주세요.\n"
                                 "- 같은 악보의 **DRM 없는 다른 영상**을 찾아 링크를 넣어보세요.\n"
                                 "- 화면에 악보가 보인다면 **화면 녹화**한 파일을 **파일 업로드** 방식으로 올려 추출할 수 있습니다."
                             )
