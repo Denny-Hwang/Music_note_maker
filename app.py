@@ -457,6 +457,16 @@ if input_mode == "YouTube 링크":
         help="악보 글자가 선명하려면 720p 이상을 권장합니다.",
     )
 
+    _ytdown_url = (
+        f"https://app.ytdown.to/en35/?url={youtube_url.strip()}"
+        if youtube_url.strip()
+        else "https://app.ytdown.to/en35/"
+    )
+    st.sidebar.caption(
+        f"💡 다운로드가 계속 실패하면 [ytdown.to에서 직접 받기]({_ytdown_url}) → "
+        "받은 파일을 **파일 업로드**로 올려주세요."
+    )
+
     with st.sidebar.expander("🔑 봇 확인 차단 해결"):
         st.caption(
             "YouTube가 '로그인 확인(봇 확인)'으로 차단할 때 사용하세요. "
@@ -581,10 +591,14 @@ if extract_btn:
                                 "🔒 DRM으로 보호된 영상입니다. "
                                 "이런 영상은 어떤 다운로더로도 받을 수 없습니다."
                             )
+                            _u = youtube_url.strip()
                             st.markdown(
                                 "YouTube 영화·렌탈·일부 공식 프리미엄 콘텐츠는 스트림이 암호화되어 "
-                                "다운로드가 원천 차단됩니다.\n\n"
+                                "다운로드가 원천 차단됩니다. 단, 일반 영상인데 이 오류가 나왔다면 "
+                                "오탐일 수 있습니다.\n\n"
                                 "**대안**\n"
+                                f"- 외부 다운로더로 시도: [ytdown.to로 이 영상 열기](https://app.ytdown.to/en35/?url={_u}) "
+                                "→ 받아지면 **파일 업로드**로 올려주세요.\n"
                                 "- 같은 악보의 **DRM 없는 다른 영상**을 찾아 링크를 넣어보세요.\n"
                                 "- 화면에 악보가 보인다면 **화면 녹화**한 파일을 **파일 업로드** 방식으로 올려 추출할 수 있습니다."
                             )
