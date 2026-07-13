@@ -42,39 +42,21 @@ streamlit run app.py
 5. 크롭 설정으로 불필요한 영역을 제거합니다
 6. PNG ZIP 또는 PDF로 내보냅니다
 
-### YouTube "봇 확인(Sign in to confirm you're not a bot)" 차단 해결
+### YouTube 다운로드가 실패할 때
 
-클라우드 서버(예: Streamlit Cloud)나 일부 IP에서는 YouTube가 봇 확인으로 다운로드를 차단합니다. 앱은 자동으로 여러 `player_client`(tv/ios/android 등)로 재시도하며, 그래도 막히면 아래 방법으로 해결합니다.
+클라우드 서버(예: Streamlit Cloud)나 일부 IP에서는 YouTube가 봇 확인/DRM 등으로 다운로드를 차단합니다. 앱은 자동으로 여러 `player_client`(web_embedded/tv/ios/android/mweb)와 `missing_pot` 포맷으로 재시도하며, 그래도 막히면:
 
-1. **cookies.txt 업로드 (가장 확실)**
-   - 브라우저 확장앱 *Get cookies.txt LOCALLY* 등으로 로그인된 상태의 유튜브 쿠키를 내보냅니다.
-   - 사이드바 **🔑 봇 확인 차단 해결 → cookies.txt 업로드** 에 넣습니다.
-2. **브라우저 쿠키 자동 사용 (로컬 실행 시)**
-   - 앱을 내 PC에서 실행할 때 `chrome`/`firefox` 등을 선택하면 로그인 쿠키를 자동으로 사용합니다.
-3. **외부 다운로더 + 파일 업로드**
-   - 차단 안내에 표시되는 링크로 영상을 직접 받은 뒤, **파일 업로드** 방식으로 올립니다.
+- **ytdown.to에서 직접 받아 파일 업로드** — 사이드바(및 오류 메시지)에 표시되는 `ytdown.to` 링크로 영상을 받은 뒤, **파일 업로드** 방식으로 올려 추출합니다.
 
-> 쿠키는 본인 계정 인증용으로만 쓰이며 로컬 임시 파일로만 처리됩니다. 공용/타인 계정 쿠키 사용은 권장하지 않습니다.
+### (선택) 프록시로 서비스 안정화
 
-### ytdown.to 수준으로 안정 운영하기 (서비스 배포용)
+서비스로 운영하며 링크 다운로드 성공률을 높이고 싶다면, residential 프록시를 설정하면 서버 IP 차단이 근본적으로 해결됩니다. UI에는 노출되지 않으며 `.streamlit/secrets.toml`(또는 환경변수 `YTDLP_PROXY`)에 설정하면 자동 적용됩니다.
 
-ytdown.to 같은 사이트가 잘 되는 이유는 **자체 IP 풀 + 토큰 발급 인프라**를 운영하기 때문입니다. 같은 수준을 원하면 아래를 순서대로 적용하세요.
+```toml
+YTDLP_PROXY = "http://user:pass@host:port"
+```
 
-1. **Residential 프록시 (가장 효과 큼, 권장)**
-   - 데이터센터 IP가 차단의 근본 원인이므로, residential/mobile 프록시를 쓰면 쿠키 없이도 안정적으로 동작합니다.
-   - Webshare, IPRoyal, Decodo 등에서 월 $3~10 수준으로 시작 가능.
-   - 설정: `.streamlit/secrets.toml` 에 아래 한 줄 추가 (또는 환경변수 `YTDLP_PROXY`)
-     ```toml
-     YTDLP_PROXY = "http://user:pass@host:port"
-     ```
-2. **PO 토큰 프로바이더 (bgutil) — 무료, 서버에 Node.js 필요**
-   - yt-dlp 플러그인 [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider)를 설치하고 프로바이더(Docker 또는 Node 스크립트)를 함께 띄우면 yt-dlp가 자동으로 PO 토큰을 발급받아 봇 확인을 통과합니다.
-   - `pip install bgutil-ytdlp-pot-provider` + 프로바이더 서버 실행 (`docker run -d -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider`)
-   - 설치돼 있으면 앱 코드 수정 없이 자동 적용됩니다.
-3. **앱 내장 자동 재시도 (기본 제공)**
-   - 여러 player_client(web_embedded/tv/ios/android/mweb) 순차 재시도
-   - `missing_pot` 포맷 허용 폴백 (PO 토큰 없이 숨겨진 포맷 사용)
-4. **쿠키 (개인용 백업 수단)** — 위의 사이드바 쿠키 옵션
+> Webshare, IPRoyal 등에서 월 $3~10 수준으로 시작 가능. 진짜 DRM 콘텐츠(영화/렌탈)는 어떤 방법으로도 다운로드할 수 없습니다.
 
 > 참고: `This video is DRM protected` 오류가 일반 영상에서 나오는 경우는 대부분 tv 클라이언트의 오탐이며, 앱이 자동으로 다른 클라이언트로 재시도합니다. 진짜 DRM 콘텐츠(영화/렌탈)는 어떤 방법으로도 다운로드할 수 없습니다.
 
