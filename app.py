@@ -68,6 +68,25 @@ def _is_bot_block(msg: str) -> bool:
     )
 
 
+def _is_drm(msg: str) -> bool:
+    """DRM 보호 영상 메시지 여부."""
+    return "drm" in msg.lower()
+
+
+def _should_retry_other_client(msg: str) -> bool:
+    """다른 player_client로 재시도할 가치가 있는 오류인지.
+
+    봇 차단, DRM(다른 client는 비암호화 포맷을 줄 수도 있음),
+    포맷 미탐색은 client 전환으로 해결되는 경우가 있다.
+    """
+    m = msg.lower()
+    return (
+        _is_bot_block(msg)
+        or _is_drm(msg)
+        or "requested format is not available" in m
+    )
+
+
 def _resolve_downloaded_path(dst_dir: str, prepared: str) -> str:
     """prepare_filename 결과와 실제 파일이 다를 수 있어 실제 파일을 탐색."""
     if os.path.exists(prepared):
@@ -143,8 +162,8 @@ def download_youtube_video(
             return _resolve_downloaded_path(dst_dir, prepared)
         except Exception as e:  # noqa: BLE001
             last_err = e
-            # 봇 차단일 때만 다음 client로 재시도, 그 외 오류는 즉시 전달
-            if _is_bot_block(str(e)):
+            # 봇 차단/DRM/포맷 미탐색은 다른 client로 재시도, 그 외 오류는 즉시 전달
+            if _should_retry_other_client(str(e)):
                 continue
             raise
 
@@ -513,6 +532,18 @@ if extract_btn:
                                 "2. 내 PC에서 실행 중이면 **브라우저 쿠키 자동 사용** 선택\n"
                                 f"3. 외부 다운로더로 받아서 **파일 업로드**: "
                                 f"[ytdown.to로 이 영상 열기](https://app.ytdown.to/en35/?url={_u})"
+                            )
+                        elif _is_drm(msg):
+                            st.error(
+                                "🔒 DRM으로 보호된 영상입니다. "
+                                "이런 영상은 어떤 다운로더로도 받을 수 없습니다."
+                            )
+                            st.markdown(
+                                "YouTube 영화·렌탈·일부 공식 프리미엄 콘텐츠는 스트림이 암호화되어 "
+                                "다운로드가 원천 차단됩니다.\n\n"
+                                "**대안**\n"
+                                "- 같은 악보의 **DRM 없는 다른 영상**을 찾아 링크를 넣어보세요.\n"
+                                "- 화면에 악보가 보인다면 **화면 녹화**한 파일을 **파일 업로드** 방식으로 올려 추출할 수 있습니다."
                             )
                         elif "Private video" in msg or "unavailable" in msg.lower():
                             st.error("비공개이거나 사용할 수 없는 영상입니다. 다른 링크를 사용해주세요.")
