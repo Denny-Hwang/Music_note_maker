@@ -431,8 +431,9 @@ input_mode = st.sidebar.radio(
 youtube_url = ""
 uploaded_video = None
 
+
 def _default_proxy() -> str:
-    """secrets 또는 환경변수에 설정된 프록시 URL."""
+    """secrets 또는 환경변수에 설정된 프록시 URL (UI 없이 조용히 적용)."""
     try:
         p = st.secrets.get("YTDLP_PROXY", "")
     except Exception:
@@ -440,9 +441,7 @@ def _default_proxy() -> str:
     return p or os.environ.get("YTDLP_PROXY", "")
 
 
-cookie_file = None
-browser_cookie = None
-proxy_url = ""
+proxy_url = _default_proxy()
 
 if input_mode == "YouTube 링크":
     youtube_url = st.sidebar.text_input(
@@ -463,38 +462,9 @@ if input_mode == "YouTube 링크":
         else "https://app.ytdown.to/en35/"
     )
     st.sidebar.caption(
-        f"💡 다운로드가 계속 실패하면 [ytdown.to에서 직접 받기]({_ytdown_url}) → "
+        f"💡 다운로드가 실패하면 [ytdown.to에서 직접 받기]({_ytdown_url}) → "
         "받은 파일을 **파일 업로드**로 올려주세요."
     )
-
-    with st.sidebar.expander("🔑 봇 확인 차단 해결"):
-        st.caption(
-            "YouTube가 '로그인 확인(봇 확인)'으로 차단할 때 사용하세요. "
-            "쿠키를 주면 대부분 통과합니다."
-        )
-        cookie_file = st.file_uploader(
-            "cookies.txt 업로드",
-            type=["txt"],
-            key="cookie_txt",
-            help="브라우저 확장앱(Get cookies.txt LOCALLY 등)으로 내보낸 유튜브 쿠키 파일.",
-        )
-        browser_opt = st.selectbox(
-            "또는 브라우저 쿠키 자동 사용 (로컬 실행 시)",
-            ["사용 안 함", "chrome", "firefox", "edge", "brave", "safari"],
-            help="앱을 내 PC에서 직접 실행할 때만 동작합니다. 클라우드 배포 시에는 cookies.txt를 쓰세요.",
-        )
-        browser_cookie = None if browser_opt == "사용 안 함" else browser_opt
-
-        proxy_url = st.text_input(
-            "프록시 URL (서비스 운영용)",
-            value=_default_proxy(),
-            placeholder="http://user:pass@host:port",
-            help=(
-                "residential 프록시를 쓰면 서버 IP 차단이 사라져 쿠키 없이도 안정 동작합니다. "
-                "secrets.toml에 YTDLP_PROXY로 설정하면 자동 적용됩니다. "
-                "http://, https://, socks5:// 지원."
-            ),
-        )
 else:
     uploaded_video = st.sidebar.file_uploader(
         "영상 파일 업로드",
@@ -548,21 +518,12 @@ if extract_btn:
                     def _on_progress(ratio, phase):
                         dl_progress.progress(ratio)
 
-                    # 업로드된 쿠키 파일을 임시 저장
-                    cookie_path = None
-                    if cookie_file is not None:
-                        cookie_path = os.path.join(tmp_dir, "cookies.txt")
-                        with open(cookie_path, "wb") as cf:
-                            cf.write(cookie_file.getvalue())
-
                     try:
                         video_path = download_youtube_video(
                             youtube_url.strip(),
                             tmp_dir,
                             max_res,
                             _on_progress,
-                            cookiefile=cookie_path,
-                            cookiesfrombrowser=browser_cookie,
                             proxy=proxy_url.strip() or None,
                         )
                         size_mb = os.path.getsize(video_path) / (1024 * 1024)
@@ -571,20 +532,10 @@ if extract_btn:
                         msg = str(e)
                         if _is_bot_block(msg):
                             _u = youtube_url.strip()
-                            st.error(
-                                "YouTube가 서버 접근을 차단했습니다(봇 확인 요구). "
-                                "아래 중 하나로 해결하세요."
-                            )
+                            st.error("YouTube가 서버 접근을 차단했습니다(봇 확인 요구).")
                             st.markdown(
-                                "**해결 방법**\n"
-                                "1. **프록시 사용 (서비스 운영이 목적이면 이것)** — 사이드바 "
-                                "**🔑 봇 확인 차단 해결 → 프록시 URL**에 residential 프록시를 넣으세요. "
-                                "서버 IP 차단이 근본 원인이라 프록시가 가장 확실합니다.\n"
-                                "2. 사이드바에서 `cookies.txt` 업로드 "
-                                "(브라우저 확장앱 *Get cookies.txt LOCALLY* 로 유튜브 쿠키 내보내기)\n"
-                                "3. 내 PC에서 실행 중이면 **브라우저 쿠키 자동 사용** 선택\n"
-                                f"4. 외부 다운로더로 받아서 **파일 업로드**: "
-                                f"[ytdown.to로 이 영상 열기](https://app.ytdown.to/en35/?url={_u})"
+                                f"👉 [ytdown.to에서 이 영상 직접 받기](https://app.ytdown.to/en35/?url={_u}) "
+                                "→ 받은 파일을 **파일 업로드** 방식으로 올려주세요."
                             )
                         elif _is_drm(msg):
                             st.error(
