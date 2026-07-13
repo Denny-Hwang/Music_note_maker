@@ -5,6 +5,7 @@
 
 import io
 import os
+import re
 import tempfile
 import zipfile
 
@@ -45,6 +46,69 @@ _init_state()
 # ──────────────────────────────────────────────
 # 유틸리티 함수
 # ──────────────────────────────────────────────
+_YOUTUBE_RE = re.compile(
+    r"(?:youtube\.com/(?:watch\?v=|embed/|shorts/|live/)|youtu\.be/)[\w\-]+",
+    re.IGNORECASE,
+)
+
+
+def is_valid_youtube_url(url: str) -> bool:
+    """유튜브 URL 형식인지 간단히 검증."""
+    return bool(url) and bool(_YOUTUBE_RE.search(url.strip()))
+
+
+def download_youtube_video(url: str, dst_dir: str, max_height: int, progress_cb=None) -> str:
+    """yt-dlp로 유튜브 영상을 다운로드하고 저장된 파일 경로를 반환.
+
+    악보 프레임 추출용이므로 오디오는 생략하고 해상도 상한을 두어 빠르게 받는다.
+    """
+    import yt_dlp
+
+    def _hook(d):
+        if progress_cb is None:
+            return
+        if d.get("status") == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            done = d.get("downloaded_bytes", 0)
+            if total:
+                progress_cb(min(done / total, 1.0), "downloading")
+        elif d.get("status") == "finished":
+            progress_cb(1.0, "finished")
+
+    outtmpl = os.path.join(dst_dir, "yt_video.%(ext)s")
+    ydl_opts = {
+        # 오디오 불필요 → video-only 우선, 해상도 상한 적용, 폴백으로 progressive/best
+        "format": (
+            f"bestvideo[height<={max_height}][ext=mp4]/"
+            f"bestvideo[height<={max_height}]/"
+            f"best[height<={max_height}]/best"
+        ),
+        "outtmpl": outtmpl,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "progress_hooks": [_hook],
+        "retries": 3,
+        "socket_timeout": 30,
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        path = ydl.prepare_filename(info)
+
+    # prepare_filename이 실제 확장자와 다를 수 있어 실제 파일을 탐색
+    if not os.path.exists(path):
+        candidates = [
+            os.path.join(dst_dir, f) for f in os.listdir(dst_dir)
+            if f.startswith("yt_video.")
+        ]
+        if not candidates:
+            raise RuntimeError("다운로드된 영상 파일을 찾을 수 없습니다.")
+        path = max(candidates, key=os.path.getsize)
+
+    return path
+
+
 def extract_frames(video_path: str, interval: float) -> list[tuple[np.ndarray, float]]:
     """interval(초) 간격으로 프레임 추출. (frame, timestamp) 리스트 반환."""
     cap = cv2.VideoCapture(video_path)
@@ -276,13 +340,37 @@ def get_cropped_images(frames, selected, applied_crop, individual_crops):
 # 사이드바
 # ──────────────────────────────────────────────
 st.sidebar.title("🎵 악보 추출기")
-st.sidebar.markdown("악보 영상을 업로드하면 악보 프레임을 자동 추출합니다.")
+st.sidebar.markdown("YouTube 링크를 넣거나 영상 파일을 업로드하면 악보 프레임을 자동 추출합니다.")
 
-uploaded_video = st.sidebar.file_uploader(
-    "영상 파일 업로드",
-    type=["mp4", "avi", "mov", "mkv", "webm"],
-    help="악보가 포함된 영상 파일을 업로드하세요.",
+input_mode = st.sidebar.radio(
+    "입력 방식",
+    ["YouTube 링크", "파일 업로드"],
+    horizontal=True,
+    key="input_mode",
 )
+
+youtube_url = ""
+uploaded_video = None
+
+if input_mode == "YouTube 링크":
+    youtube_url = st.sidebar.text_input(
+        "YouTube URL",
+        placeholder="https://www.youtube.com/watch?v=...",
+        help="악보가 포함된 유튜브 영상 링크를 붙여넣으세요.",
+    )
+    max_res = st.sidebar.select_slider(
+        "다운로드 최대 해상도",
+        options=[480, 720, 1080, 1440, 2160],
+        value=1080,
+        help="악보 글자가 선명하려면 720p 이상을 권장합니다.",
+    )
+else:
+    uploaded_video = st.sidebar.file_uploader(
+        "영상 파일 업로드",
+        type=["mp4", "avi", "mov", "mkv", "webm"],
+        help="악보가 포함된 영상 파일을 업로드하세요.",
+    )
+    max_res = 1080
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("추출 설정")
@@ -307,18 +395,53 @@ st.caption("악보 영상 업로드 → 악보 프레임 추출 → 크롭 → P
 
 # ── 추출 로직 ──
 if extract_btn:
-    if uploaded_video is None:
-        st.error("사이드바에서 영상 파일을 업로드해주세요.")
+    use_url = input_mode == "YouTube 링크"
+    has_input = (use_url and is_valid_youtube_url(youtube_url)) or (
+        not use_url and uploaded_video is not None
+    )
+
+    if not has_input:
+        if use_url:
+            st.error("유효한 YouTube 링크를 입력해주세요.")
+        else:
+            st.error("사이드바에서 영상 파일을 업로드해주세요.")
     else:
         tmp_dir = tempfile.mkdtemp()
         try:
             with st.status("악보 추출 중...", expanded=True) as status:
-                # 1) 업로드된 영상을 임시 파일로 저장
-                st.write("영상 파일을 준비하고 있습니다...")
-                video_ext = os.path.splitext(uploaded_video.name)[1] or ".mp4"
-                video_path = os.path.join(tmp_dir, f"video{video_ext}")
-                with open(video_path, "wb") as vf:
-                    vf.write(uploaded_video.getvalue())
+                # 1) 입력 소스에서 영상 파일 준비
+                if use_url:
+                    st.write("YouTube 영상을 다운로드하고 있습니다...")
+                    dl_progress = st.progress(0)
+
+                    def _on_progress(ratio, phase):
+                        dl_progress.progress(ratio)
+
+                    try:
+                        video_path = download_youtube_video(
+                            youtube_url.strip(), tmp_dir, max_res, _on_progress
+                        )
+                        size_mb = os.path.getsize(video_path) / (1024 * 1024)
+                        st.write(f"다운로드 완료 ({size_mb:.1f} MB)")
+                    except Exception as e:
+                        msg = str(e)
+                        if "Sign in to confirm" in msg or "bot" in msg.lower():
+                            st.error(
+                                "YouTube가 서버 접근을 차단했습니다(봇 확인 요구). "
+                                "'파일 업로드' 방식으로 영상을 직접 올려주세요."
+                            )
+                        elif "Private video" in msg or "unavailable" in msg.lower():
+                            st.error("비공개이거나 사용할 수 없는 영상입니다. 다른 링크를 사용해주세요.")
+                        else:
+                            st.error(f"영상 다운로드 실패: {msg}")
+                        status.update(label="다운로드 실패", state="error")
+                        st.stop()
+                else:
+                    st.write("영상 파일을 준비하고 있습니다...")
+                    video_ext = os.path.splitext(uploaded_video.name)[1] or ".mp4"
+                    video_path = os.path.join(tmp_dir, f"video{video_ext}")
+                    with open(video_path, "wb") as vf:
+                        vf.write(uploaded_video.getvalue())
 
                 # 2) 프레임 추출
                 st.write("프레임을 추출하고 있습니다...")
