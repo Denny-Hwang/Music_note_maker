@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>🎵 합창 악보 추출기 (웹)</title>
+    <meta
+      name="description"
+      content="악보 영상에서 악보 프레임을 자동 추출하고 크롭 후 PDF/PNG로 내보내는 브라우저 웹앱 (서버 불필요)"
+    />
+    <link rel="stylesheet" href="styles.css" />
+    <!-- 클라이언트 사이드 라이브러리 (로컬 번들 - 오프라인/CSP 안전) -->
+    <script src="vendor/jszip.min.js"></script>
+    <script src="vendor/jspdf.umd.min.js"></script>
+  </head>
+  <body>
+    <div class="layout">
+      <!-- ── 사이드바 ── -->
+      <aside class="sidebar">
+        <h1>🎵 악보 추출기</h1>
+        <p class="subtitle">
+          영상 파일을 올리면 악보 프레임을 자동 추출합니다. 모든 처리는
+          브라우저 안에서 이루어집니다.
+        </p>
+
+        <div class="field">
+          <label for="videoFile">영상 파일 업로드</label>
+          <input
+            type="file"
+            id="videoFile"
+            accept="video/mp4,video/webm,video/quicktime,video/*"
+          />
+          <div class="hint">mp4 / webm / mov 권장 (브라우저가 디코딩 가능한 형식)</div>
+        </div>
+
+        <details style="margin-bottom: 16px">
+          <summary style="cursor: pointer; color: var(--accent-2); font-size: 13px">
+            YouTube 링크로 받고 싶다면?
+          </summary>
+          <div class="hint" style="margin-top: 8px">
+            브라우저만으로는 YouTube 영상을 직접 받을 수 없습니다. 아래에서 링크를
+            넣고 외부 다운로더로 받은 뒤, 위 <b>파일 업로드</b>로 올려주세요.
+          </div>
+          <div class="field" style="margin-top: 8px">
+            <input type="text" id="ytUrl" placeholder="https://www.youtube.com/watch?v=..." />
+          </div>
+          <a
+            id="ytLink"
+            class="btn small"
+            style="width: 100%"
+            href="https://app.ytdown.to/en35/"
+            target="_blank"
+            rel="noopener"
+            >⬇️ ytdown.to에서 받기</a
+          >
+        </details>
+
+        <hr />
+        <h1 style="font-size: 15px">추출 설정</h1>
+
+        <div class="field">
+          <label for="frameInterval">프레임 추출 간격</label>
+          <input type="range" id="frameInterval" min="0.5" max="5" step="0.5" value="1" />
+          <div class="range-row"><span>촘촘</span><span id="frameIntervalVal"></span><span>성김</span></div>
+        </div>
+
+        <div class="field">
+          <label for="brightness">밝기 임계값</label>
+          <input type="range" id="brightness" min="20" max="80" step="5" value="40" />
+          <div class="range-row"><span>20%</span><span id="brightnessVal"></span><span>80%</span></div>
+        </div>
+
+        <div class="field">
+          <label for="hashThreshold">중복 제거 임계값 (해밍 거리)</label>
+          <input type="range" id="hashThreshold" min="1" max="25" step="1" value="10" />
+          <div class="range-row"><span>1</span><span id="hashThresholdVal"></span><span>25</span></div>
+        </div>
+
+        <button class="btn primary" id="extractBtn">🎼 악보 추출 시작</button>
+
+        <div id="statusBox" class="hidden" style="margin-top: 16px">
+          <div class="progress" id="progressBar"><div></div></div>
+          <div class="log" id="statusLog"></div>
+        </div>
+      </aside>
+
+      <!-- ── 메인 ── -->
+      <main class="main">
+        <h2>합창 악보 추출기</h2>
+        <p class="caption">
+          악보 영상 업로드 → 악보 프레임 추출 → 크롭 → PDF/PNG 내보내기 · 서버 없이
+          브라우저에서 동작
+        </p>
+
+        <div id="resultsSection" class="hidden">
+          <div class="card">
+            <h3 id="resultCount">추출된 악보 프레임</h3>
+
+            <!-- 크롭 -->
+            <h3>✂️ 전체 크롭 설정</h3>
+            <p class="caption">
+              첫 번째 이미지 위에서 크롭 영역을 <b>드래그</b>하거나 숫자를 입력한 뒤,
+              <b>전체 적용</b>을 눌러주세요.
+            </p>
+            <div class="crop-wrap">
+              <div class="crop-canvas-box">
+                <canvas id="cropCanvas"></canvas>
+              </div>
+              <div class="crop-controls">
+                <div class="crop-grid">
+                  <div class="field">
+                    <label>위 %</label>
+                    <input type="number" id="cropTop" min="0" max="49" step="0.1" value="0" />
+                  </div>
+                  <div class="field">
+                    <label>아래 %</label>
+                    <input type="number" id="cropBottom" min="0" max="49" step="0.1" value="0" />
+                  </div>
+                  <div class="field">
+                    <label>왼쪽 %</label>
+                    <input type="number" id="cropLeft" min="0" max="49" step="0.1" value="0" />
+                  </div>
+                  <div class="field">
+                    <label>오른쪽 %</label>
+                    <input type="number" id="cropRight" min="0" max="49" step="0.1" value="0" />
+                  </div>
+                </div>
+                <div class="row" style="margin-top: 12px">
+                  <button class="btn primary" id="applyCrop">✅ 전체 적용</button>
+                </div>
+                <div class="row" style="margin-top: 8px">
+                  <button class="btn ghost" id="resetCrop">🔄 크롭 초기화</button>
+                </div>
+              </div>
+            </div>
+            <div id="cropStatus" class="notice info">크롭 미적용 (원본)</div>
+          </div>
+
+          <!-- 프레임 선택 -->
+          <div class="card">
+            <h3>📋 프레임 선택</h3>
+            <div class="row" style="margin-bottom: 14px">
+              <button class="btn ghost" id="selectAll">전체 선택</button>
+              <button class="btn ghost" id="deselectAll">전체 해제</button>
+            </div>
+            <div class="frame-grid" id="frameGrid"></div>
+          </div>
+
+          <!-- 내보내기 -->
+          <div class="card">
+            <h3>📤 내보내기</h3>
+            <div id="exportSummary" class="notice warn">내보낼 프레임을 선택해주세요.</div>
+
+            <div id="exportButtons" class="hidden">
+              <button class="btn ghost" id="togglePreview" style="margin-bottom: 14px">
+                👀 최종 미리보기 보기/숨기기
+              </button>
+              <div id="previewArea" class="hidden" style="margin-bottom: 14px"></div>
+
+              <div class="export-grid">
+                <div class="export-col">
+                  <h4>📦 PNG ZIP</h4>
+                  <button class="btn" id="exportPng">PNG ZIP 다운로드</button>
+                </div>
+                <div class="export-col">
+                  <h4>📄 A4 PDF (자동 배치)</h4>
+                  <div class="row" style="margin-bottom: 10px">
+                    <div class="field" style="margin: 0">
+                      <label>여백 (mm)</label>
+                      <input type="number" id="pdfMargin" min="5" max="30" value="10" />
+                    </div>
+                    <div class="field" style="margin: 0">
+                      <label>간격 (mm)</label>
+                      <input type="number" id="pdfSpacing" min="0" max="20" value="5" />
+                    </div>
+                  </div>
+                  <button class="btn" id="exportAutoPdf">자동 배치 PDF 다운로드</button>
+                </div>
+                <div class="export-col">
+                  <h4>📄 개별 PDF</h4>
+                  <p class="caption" style="margin-top: 0">1 이미지 = 1 A4 페이지</p>
+                  <button class="btn" id="exportIndPdf">개별 PDF 다운로드</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <p class="footer-note">
+          ⚠️ 추출한 악보의 저작권 책임은 사용자에게 있습니다. 개인 연습·학습 목적으로만
+          사용하세요. · 이 페이지는 어떤 데이터도 서버로 전송하지 않으며, 모든 처리는
+          여러분의 브라우저 안에서만 이루어집니다.
+        </p>
+      </main>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
