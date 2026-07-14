@@ -1,6 +1,41 @@
 # 🎵 YouTube 합창 악보 추출기
 
-YouTube 합창 악보 영상에서 악보 프레임만 자동 추출하고, 중복 제거 후 인터랙티브 크롭과 A4 PDF/PNG 내보내기를 지원하는 Streamlit 웹앱입니다.
+악보 영상에서 악보 프레임만 자동 추출하고, 중복 제거 후 인터랙티브 크롭과 A4 PDF/PNG 내보내기를 지원합니다.
+
+두 가지 버전을 제공합니다:
+
+| 버전 | 실행 | 특징 |
+|------|------|------|
+| **정적 웹앱** (`docs/`) | GitHub Pages / 브라우저 | 서버 불필요, 모든 처리가 브라우저 안에서. 영상 업로드 방식 |
+| **Streamlit 앱** (`app.py`) | `streamlit run app.py` | Python 서버 기반. YouTube 링크 자동 다운로드(yt-dlp) 지원 |
+
+> 두 버전은 동일한 악보 추출 로직(밝기 + 오선 감지 → perceptual hash 중복 제거 → 크롭 → PDF/PNG)을 공유합니다.
+
+## 🌐 정적 웹 버전 (GitHub Pages)
+
+`docs/` 폴더에 있는 순수 HTML/JS 단일 페이지 앱입니다. **빌드 도구·서버·설치가 전혀 필요 없습니다.** 영상 디코딩·프레임 추출·악보 감지·중복 제거·크롭·PDF/PNG 생성까지 모두 브라우저 안에서 이루어지며, 어떤 데이터도 서버로 전송되지 않습니다.
+
+**로컬 미리보기**
+
+```bash
+# docs 폴더를 아무 정적 서버로 열면 됩니다
+npx http-server docs -p 8080
+# 또는
+python3 -m http.server 8080 -d docs
+```
+
+**GitHub Pages 배포**
+
+1. 저장소 **Settings → Pages** 이동
+2. **Source**를 `Deploy from a branch`로 설정
+3. Branch를 `main`, 폴더를 **`/docs`**로 지정 후 저장
+4. 잠시 후 `https://<사용자>.github.io/<저장소>/` 에서 접속
+
+> **YouTube 링크에 대해**: 브라우저만으로는 유튜브 영상을 직접 받을 수 없습니다(CORS·봇 차단). 정적 웹 버전은 사이드바의 안내에 따라 외부 다운로더(ytdown.to)로 영상을 받은 뒤 **파일 업로드**로 올리는 흐름을 사용합니다. YouTube 자동 다운로드가 필요하면 아래 Streamlit 버전을 이용하세요.
+
+사용된 클라이언트 라이브러리(JSZip, jsPDF)는 `docs/vendor/`에 로컬 번들로 포함되어 있어 오프라인·CSP 환경에서도 안전하게 동작합니다.
+
+## 🖥️ Streamlit 버전
 
 ## 주요 기능
 

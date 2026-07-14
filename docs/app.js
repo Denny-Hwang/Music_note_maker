@@ -1,0 +1,794 @@
+/*
+ * 합창 악보 추출기 - 정적 웹앱 (GitHub Pages)
+ * 서버 없이 브라우저 안에서 동작합니다.
+ * 영상 업로드 → 프레임 추출 → 악보 감지 → 중복 제거 → 크롭 → PDF/PNG 내보내기
+ *
+ * Streamlit 버전(app.py)의 로직을 클라이언트 JS로 이식한 것입니다.
+ * yt-dlp 기반 YouTube 자동 다운로드는 서버가 필요하므로,
+ * 외부 다운로더 안내 + 파일 업로드로 대체합니다.
+ */
+
+const MAX_STORE_W = 1280; // 저장 프레임 최대 가로 폭 (메모리·품질 균형)
+const DETECT_W = 480;     // 악보 감지용 다운스케일 폭
+
+// ──────────────────────────────────────────────
+// 전역 상태
+// ──────────────────────────────────────────────
+const state = {
+  frames: [],          // [{ canvas, timestamp, selected }]
+  appliedCrop: null,   // { top, bottom, left, right } (전체 적용)
+  individualCrops: {}, // { index: {top,bottom,left,right} }
+  pendingCrop: { top: 0, bottom: 0, left: 0, right: 0 },
+  refImage: null,      // 크롭 기준 이미지 (첫 프레임 canvas)
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+// ──────────────────────────────────────────────
+// 유틸
+// ──────────────────────────────────────────────
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else if (k === "text") node.textContent = v;
+    else if (k === "html") node.innerHTML = v;
+    else if (k.startsWith("on") && typeof v === "function") {
+      node.addEventListener(k.slice(2), v);
+    } else node.setAttribute(k, v);
+  }
+  for (const c of [].concat(children)) {
+    if (c == null) continue;
+    node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+  }
+  return node;
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = el("a", { href: url, download: filename });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function dataURLToBase64(dataURL) {
+  return dataURL.split(",")[1];
+}
+
+// ──────────────────────────────────────────────
+// 프레임 추출 (HTML5 video + canvas)
+// ──────────────────────────────────────────────
+function loadVideo(file) {
+  return new Promise((resolve, reject) => {
+    const video = document.createElement("video");
+    video.preload = "auto";
+    video.muted = true;
+    video.playsInline = true;
+    video.src = URL.createObjectURL(file);
+    video.onloadedmetadata = () => resolve(video);
+    video.onerror = () =>
+      reject(
+        new Error(
+          "영상을 열 수 없습니다. 브라우저가 이 형식을 지원하지 않을 수 있습니다 (mp4/webm/mov 권장)."
+        )
+      );
+  });
+}
+
+function seek(video, time) {
+  return new Promise((resolve, reject) => {
+    const onSeeked = () => {
+      video.removeEventListener("seeked", onSeeked);
+      resolve();
+    };
+    video.addEventListener("seeked", onSeeked);
+    const onErr = () => {
+      video.removeEventListener("error", onErr);
+      reject(new Error("프레임 seek 실패"));
+    };
+    video.addEventListener("error", onErr, { once: true });
+    video.currentTime = Math.min(time, Math.max(0, video.duration - 0.05));
+  });
+}
+
+// ──────────────────────────────────────────────
+// 악보 프레임 감지 (밝기 + 수평선/오선 감지)
+// app.py 의 is_score_frame 을 이식
+// ──────────────────────────────────────────────
+function toGray(imageData) {
+  const { data, width, height } = imageData;
+  const gray = new Uint8ClampedArray(width * height);
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    // OpenCV BGR2GRAY 와 동일 가중치
+    gray[p] = (data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114) | 0;
+  }
+  return gray;
+}
+
+// 적분영상 기반 15x15 박스 평균으로 adaptiveThreshold(GAUSSIAN 근사)
+function isScoreFrame(gray, w, h, brightnessThreshold) {
+  const n = w * h;
+
+  // 1) 밝기: >200 픽셀 비율
+  let bright = 0;
+  for (let i = 0; i < n; i++) if (gray[i] > 200) bright++;
+  if (bright / n < brightnessThreshold) return false;
+
+  // 2) 적분영상
+  // integral[(y+1)*(w+1)+(x+1)]
+  const iw = w + 1;
+  const integral = new Float64Array(iw * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < w; x++) {
+      rowSum += gray[y * w + x];
+      integral[(y + 1) * iw + (x + 1)] =
+        integral[y * iw + (x + 1)] + rowSum;
+    }
+  }
+  const rad = 7; // 15x15 (blockSize 15)
+  const C = 10;
+  const boxMean = (x, y) => {
+    const x1 = Math.max(0, x - rad);
+    const y1 = Math.max(0, y - rad);
+    const x2 = Math.min(w - 1, x + rad);
+    const y2 = Math.min(h - 1, y + rad);
+    const area = (x2 - x1 + 1) * (y2 - y1 + 1);
+    const s =
+      integral[(y2 + 1) * iw + (x2 + 1)] -
+      integral[y1 * iw + (x2 + 1)] -
+      integral[(y2 + 1) * iw + x1] +
+      integral[y1 * iw + x1];
+    return s / area;
+  };
+
+  // 3) on-mask (BINARY_INV): on = gray <= localMean - C, 그리고
+  //    수평 커널 open(길이 k) 근사: 길이 k 이상 런만 남김
+  const k = Math.max(1, Math.floor(w / 5));
+  const lineThresh = w * 0.3;
+  const lineRows = [];
+  for (let y = 0; y < h; y++) {
+    let survive = 0;
+    let run = 0;
+    for (let x = 0; x < w; x++) {
+      const on = gray[y * w + x] <= boxMean(x, y) - C;
+      if (on) {
+        run++;
+      } else {
+        if (run >= k) survive += run;
+        run = 0;
+      }
+    }
+    if (run >= k) survive += run;
+    if (survive > lineThresh) lineRows.push(y);
+  }
+
+  if (lineRows.length === 0) return false;
+
+  // 4) distinct 수평선 그룹 카운트
+  const gap = Math.max(3, Math.round(h / 100));
+  let groups = 1;
+  for (let i = 1; i < lineRows.length; i++) {
+    if (lineRows[i] - lineRows[i - 1] > gap) groups++;
+  }
+  return groups >= 3;
+}
+
+// ──────────────────────────────────────────────
+// Perceptual Hash (imagehash.phash 이식: 32x32 → DCT → 8x8 → median)
+// ──────────────────────────────────────────────
+const DCT_N = 32;
+const dctCos = (() => {
+  // cos[k][x] = cos(pi/N * (x+0.5) * k)
+  const t = [];
+  for (let k = 0; k < DCT_N; k++) {
+    t[k] = new Float64Array(DCT_N);
+    for (let x = 0; x < DCT_N; x++) {
+      t[k][x] = Math.cos((Math.PI / DCT_N) * (x + 0.5) * k);
+    }
+  }
+  return t;
+})();
+
+function phash(canvas) {
+  const c = document.createElement("canvas");
+  c.width = DCT_N;
+  c.height = DCT_N;
+  const ctx = c.getContext("2d");
+  ctx.drawImage(canvas, 0, 0, DCT_N, DCT_N);
+  const img = ctx.getImageData(0, 0, DCT_N, DCT_N).data;
+  const px = new Float64Array(DCT_N * DCT_N);
+  for (let i = 0, p = 0; i < img.length; i += 4, p++) {
+    px[p] = img[i] * 0.299 + img[i + 1] * 0.587 + img[i + 2] * 0.114;
+  }
+  // 행 방향 DCT
+  const tmp = new Float64Array(DCT_N * DCT_N);
+  for (let y = 0; y < DCT_N; y++) {
+    for (let k = 0; k < DCT_N; k++) {
+      let s = 0;
+      const cos = dctCos[k];
+      for (let x = 0; x < DCT_N; x++) s += px[y * DCT_N + x] * cos[x];
+      tmp[y * DCT_N + k] = s;
+    }
+  }
+  // 열 방향 DCT
+  const dct = new Float64Array(DCT_N * DCT_N);
+  for (let x = 0; x < DCT_N; x++) {
+    for (let k = 0; k < DCT_N; k++) {
+      let s = 0;
+      const cos = dctCos[k];
+      for (let y = 0; y < DCT_N; y++) s += tmp[y * DCT_N + x] * cos[y];
+      dct[k * DCT_N + x] = s;
+    }
+  }
+  // 좌상단 8x8
+  const low = [];
+  for (let y = 0; y < 8; y++)
+    for (let x = 0; x < 8; x++) low.push(dct[y * DCT_N + x]);
+  const sorted = [...low].sort((a, b) => a - b);
+  const med = (sorted[31] + sorted[32]) / 2;
+  return low.map((v) => (v > med ? 1 : 0));
+}
+
+function hamming(a, b) {
+  let d = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
+  return d;
+}
+
+// ──────────────────────────────────────────────
+// 크롭
+// ──────────────────────────────────────────────
+function applyCrop(srcCanvas, crop) {
+  if (!crop) return srcCanvas;
+  const w = srcCanvas.width;
+  const h = srcCanvas.height;
+  const x1 = Math.round((w * crop.left) / 100);
+  const y1 = Math.round((h * crop.top) / 100);
+  const x2 = Math.round((w * (100 - crop.right)) / 100);
+  const y2 = Math.round((h * (100 - crop.bottom)) / 100);
+  if (x2 <= x1 || y2 <= y1) return srcCanvas;
+  const c = document.createElement("canvas");
+  c.width = x2 - x1;
+  c.height = y2 - y1;
+  c.getContext("2d").drawImage(srcCanvas, x1, y1, x2 - x1, y2 - y1, 0, 0, x2 - x1, y2 - y1);
+  return c;
+}
+
+function effectiveCrop(i) {
+  if (state.individualCrops[i]) return state.individualCrops[i];
+  return state.appliedCrop;
+}
+
+function getCroppedImages() {
+  const out = [];
+  state.frames.forEach((f, i) => {
+    if (!f.selected) return;
+    out.push(applyCrop(f.canvas, effectiveCrop(i)));
+  });
+  return out;
+}
+
+// ──────────────────────────────────────────────
+// 내보내기 (PNG ZIP, A4 PDF)
+// ──────────────────────────────────────────────
+async function exportPngZip() {
+  const imgs = getCroppedImages();
+  const zip = new JSZip();
+  imgs.forEach((c, i) => {
+    const name = `score_${String(i + 1).padStart(3, "0")}.png`;
+    zip.file(name, dataURLToBase64(c.toDataURL("image/png")), { base64: true });
+  });
+  const blob = await zip.generateAsync({ type: "blob" });
+  downloadBlob(blob, "score_images.zip");
+}
+
+function exportAutoPdf(marginMm, spacingMm) {
+  const { jsPDF } = window.jspdf;
+  const pdf = new jsPDF({ unit: "mm", format: "a4" });
+  const pageW = 210;
+  const pageH = 297;
+  const contentW = pageW - 2 * marginMm;
+  let y = marginMm;
+  const imgs = getCroppedImages();
+  imgs.forEach((c) => {
+    const dispW = contentW;
+    const dispH = contentW * (c.height / c.width);
+    if (y + dispH > pageH - marginMm && y > marginMm) {
+      pdf.addPage();
+      y = marginMm;
+    }
+    pdf.addImage(c.toDataURL("image/png"), "PNG", marginMm, y, dispW, dispH);
+    y += dispH + spacingMm;
+  });
+  pdf.save("score_auto_layout.pdf");
+}
+
+function exportIndividualPdf() {
+  const { jsPDF } = window.jspdf;
+  const pdf = new jsPDF({ unit: "mm", format: "a4" });
+  const pageW = 210;
+  const pageH = 297;
+  const margin = 10;
+  const contentW = pageW - 2 * margin;
+  const contentH = pageH - 2 * margin;
+  const imgs = getCroppedImages();
+  imgs.forEach((c, i) => {
+    if (i > 0) pdf.addPage();
+    const ratio = c.width / c.height;
+    let dispW, dispH;
+    if (contentW / ratio <= contentH) {
+      dispW = contentW;
+      dispH = contentW / ratio;
+    } else {
+      dispH = contentH;
+      dispW = contentH * ratio;
+    }
+    const x = (pageW - dispW) / 2;
+    const y = (pageH - dispH) / 2;
+    pdf.addImage(c.toDataURL("image/png"), "PNG", x, y, dispW, dispH);
+  });
+  pdf.save("score_individual.pdf");
+}
+
+// ──────────────────────────────────────────────
+// 크롭 에디터 (기준 이미지 위 드래그 + 숫자 입력)
+// ──────────────────────────────────────────────
+function drawCropPreview() {
+  const canvas = $("#cropCanvas");
+  const img = state.refImage;
+  if (!img) return;
+  const maxW = 640;
+  const scale = Math.min(1, maxW / img.width);
+  canvas.width = Math.round(img.width * scale);
+  canvas.height = Math.round(img.height * scale);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+  const { top, bottom, left, right } = state.pendingCrop;
+  const w = canvas.width;
+  const h = canvas.height;
+  const x1 = (w * left) / 100;
+  const y1 = (h * top) / 100;
+  const x2 = (w * (100 - right)) / 100;
+  const y2 = (h * (100 - bottom)) / 100;
+
+  // 바깥 마스크
+  ctx.fillStyle = "rgba(0,0,0,0.5)";
+  if (y1 > 0) ctx.fillRect(0, 0, w, y1);
+  if (y2 < h) ctx.fillRect(0, y2, w, h - y2);
+  if (x1 > 0) ctx.fillRect(0, y1, x1, y2 - y1);
+  if (x2 < w) ctx.fillRect(x2, y1, w - x2, y2 - y1);
+  // 빨간 테두리
+  ctx.strokeStyle = "#ff0000";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+}
+
+function syncCropInputs() {
+  $("#cropTop").value = state.pendingCrop.top.toFixed(1);
+  $("#cropBottom").value = state.pendingCrop.bottom.toFixed(1);
+  $("#cropLeft").value = state.pendingCrop.left.toFixed(1);
+  $("#cropRight").value = state.pendingCrop.right.toFixed(1);
+}
+
+function setupCropDrag() {
+  const canvas = $("#cropCanvas");
+  let dragging = false;
+  let start = null;
+
+  const pos = (e) => {
+    const r = canvas.getBoundingClientRect();
+    const cx = (e.touches ? e.touches[0].clientX : e.clientX) - r.left;
+    const cy = (e.touches ? e.touches[0].clientY : e.clientY) - r.top;
+    return {
+      x: Math.max(0, Math.min(1, cx / r.width)),
+      y: Math.max(0, Math.min(1, cy / r.height)),
+    };
+  };
+
+  const begin = (e) => {
+    e.preventDefault();
+    dragging = true;
+    start = pos(e);
+  };
+  const move = (e) => {
+    if (!dragging) return;
+    e.preventDefault();
+    const cur = pos(e);
+    const l = Math.min(start.x, cur.x) * 100;
+    const rr = (1 - Math.max(start.x, cur.x)) * 100;
+    const t = Math.min(start.y, cur.y) * 100;
+    const b = (1 - Math.max(start.y, cur.y)) * 100;
+    state.pendingCrop = { top: t, bottom: b, left: l, right: rr };
+    syncCropInputs();
+    drawCropPreview();
+  };
+  const end = () => {
+    dragging = false;
+  };
+
+  canvas.addEventListener("mousedown", begin);
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", end);
+  canvas.addEventListener("touchstart", begin, { passive: false });
+  window.addEventListener("touchmove", move, { passive: false });
+  window.addEventListener("touchend", end);
+}
+
+// ──────────────────────────────────────────────
+// 결과 렌더링
+// ──────────────────────────────────────────────
+function renderCropStatus() {
+  const box = $("#cropStatus");
+  const ac = state.appliedCrop;
+  if (ac) {
+    box.className = "notice ok";
+    box.textContent = `적용된 크롭 — 위: ${ac.top.toFixed(1)}% | 아래: ${ac.bottom.toFixed(
+      1
+    )}% | 왼쪽: ${ac.left.toFixed(1)}% | 오른쪽: ${ac.right.toFixed(1)}%`;
+  } else {
+    box.className = "notice info";
+    box.textContent = "크롭 미적용 (원본)";
+  }
+}
+
+function renderGrid() {
+  const grid = $("#frameGrid");
+  grid.innerHTML = "";
+  state.frames.forEach((f, i) => {
+    const cropped = applyCrop(f.canvas, effectiveCrop(i));
+    const img = el("img", { src: cropped.toDataURL("image/png") });
+
+    const checkbox = el("input", { type: "checkbox" });
+    checkbox.checked = f.selected;
+    checkbox.addEventListener("change", () => {
+      f.selected = checkbox.checked;
+      card.classList.toggle("deselected", !f.selected);
+      updateExportSummary();
+    });
+
+    const card = el("div", { class: "frame-card" + (f.selected ? "" : " deselected") }, [
+      img,
+      el("div", { class: "meta" }, [
+        el("label", { class: "sel" }, [checkbox, `#${i + 1} (${f.timestamp.toFixed(1)}초)`]),
+      ]),
+      buildIndividualCrop(i),
+    ]);
+    grid.appendChild(card);
+  });
+}
+
+function buildIndividualCrop(i) {
+  const details = el("details");
+  const summary = el("summary", { text: `개별 크롭 #${i + 1}` });
+  const has = !!state.individualCrops[i];
+
+  const useCb = el("input", { type: "checkbox" });
+  useCb.checked = has;
+
+  const cur = state.individualCrops[i] || { top: 0, bottom: 0, left: 0, right: 0 };
+  const mk = (label, key) => {
+    const inp = el("input", {
+      type: "number",
+      min: "0",
+      max: "49",
+      step: "0.1",
+      value: cur[key],
+    });
+    inp.addEventListener("change", () => {
+      if (!state.individualCrops[i]) return;
+      state.individualCrops[i][key] = clampPct(parseFloat(inp.value) || 0);
+      renderGridCard(i);
+    });
+    return el("div", { class: "field" }, [el("label", { text: label }), inp]);
+  };
+
+  const gridEl = el("div", { class: "crop-grid" }, [
+    mk("위 %", "top"),
+    mk("아래 %", "bottom"),
+    mk("왼쪽 %", "left"),
+    mk("오른쪽 %", "right"),
+  ]);
+  gridEl.style.display = has ? "grid" : "none";
+
+  useCb.addEventListener("change", () => {
+    if (useCb.checked) {
+      state.individualCrops[i] = { ...cur };
+      gridEl.style.display = "grid";
+    } else {
+      delete state.individualCrops[i];
+      gridEl.style.display = "none";
+    }
+    renderGridCard(i);
+  });
+
+  const toggle = el("label", { class: "sel", style: "margin:6px 0" }, [
+    useCb,
+    "개별 크롭 사용",
+  ]);
+  details.appendChild(summary);
+  details.appendChild(toggle);
+  details.appendChild(gridEl);
+  return details;
+}
+
+function clampPct(v) {
+  return Math.max(0, Math.min(49, v));
+}
+
+// 개별 카드 미리보기만 갱신 (전체 재렌더 없이)
+function renderGridCard(i) {
+  const cards = $$("#frameGrid .frame-card");
+  const card = cards[i];
+  if (!card) return;
+  const cropped = applyCrop(state.frames[i].canvas, effectiveCrop(i));
+  card.querySelector("img").src = cropped.toDataURL("image/png");
+}
+
+function updateExportSummary() {
+  const count = state.frames.filter((f) => f.selected).length;
+  const box = $("#exportSummary");
+  const exportArea = $("#exportButtons");
+  if (count === 0) {
+    box.className = "notice warn";
+    box.textContent = "내보낼 프레임을 선택해주세요.";
+    exportArea.classList.add("hidden");
+  } else {
+    box.className = "notice info";
+    box.textContent = `선택된 프레임: ${count}개`;
+    exportArea.classList.remove("hidden");
+  }
+}
+
+function showResults() {
+  $("#resultsSection").classList.remove("hidden");
+  // 크롭 기준 이미지 = 첫 프레임
+  state.refImage = state.frames[0].canvas;
+  state.pendingCrop = { top: 0, bottom: 0, left: 0, right: 0 };
+  syncCropInputs();
+  drawCropPreview();
+  renderCropStatus();
+  renderGrid();
+  updateExportSummary();
+  $("#resultCount").textContent = `추출된 악보 프레임 (${state.frames.length}개)`;
+  $("#resultsSection").scrollIntoView({ behavior: "smooth" });
+}
+
+// ──────────────────────────────────────────────
+// 메인 추출 파이프라인
+// ──────────────────────────────────────────────
+async function runExtraction(file) {
+  const interval = parseFloat($("#frameInterval").value);
+  const brightness = parseInt($("#brightness").value, 10) / 100;
+  const hashThresh = parseInt($("#hashThreshold").value, 10);
+
+  const statusBox = $("#statusBox");
+  const bar = $("#progressBar > div");
+  const log = $("#statusLog");
+  statusBox.classList.remove("hidden");
+  log.textContent = "";
+  bar.style.width = "0%";
+  const addLog = (m) => {
+    log.textContent += m + "\n";
+  };
+
+  let video;
+  try {
+    addLog("영상을 불러오는 중...");
+    video = await loadVideo(file);
+  } catch (e) {
+    addLog("❌ " + e.message);
+    return;
+  }
+
+  const duration = video.duration;
+  if (!isFinite(duration) || duration <= 0) {
+    addLog("❌ 영상 길이를 확인할 수 없습니다.");
+    return;
+  }
+
+  // 저장 캔버스 스케일
+  const vidW = video.videoWidth;
+  const vidH = video.videoHeight;
+  const storeScale = Math.min(1, MAX_STORE_W / vidW);
+  const storeW = Math.round(vidW * storeScale);
+  const storeH = Math.round(vidH * storeScale);
+  const detScale = DETECT_W / storeW;
+  const detW = DETECT_W;
+  const detH = Math.max(1, Math.round(storeH * detScale));
+
+  const bigCanvas = el("canvas", {});
+  bigCanvas.width = storeW;
+  bigCanvas.height = storeH;
+  const bigCtx = bigCanvas.getContext("2d", { willReadFrequently: false });
+
+  const detCanvas = el("canvas", {});
+  detCanvas.width = detW;
+  detCanvas.height = detH;
+  const detCtx = detCanvas.getContext("2d", { willReadFrequently: true });
+
+  const timestamps = [];
+  for (let t = 0; t < duration; t += interval) timestamps.push(t);
+
+  addLog(`총 ${timestamps.length}개 지점에서 프레임을 확인합니다...`);
+
+  const keptFrames = [];
+  const keptHashes = [];
+  let scoreCount = 0;
+
+  for (let idx = 0; idx < timestamps.length; idx++) {
+    try {
+      await seek(video, timestamps[idx]);
+    } catch (e) {
+      break;
+    }
+    bigCtx.drawImage(video, 0, 0, storeW, storeH);
+    detCtx.drawImage(bigCanvas, 0, 0, detW, detH);
+    const gray = toGray(detCtx.getImageData(0, 0, detW, detH));
+
+    if (isScoreFrame(gray, detW, detH, brightness)) {
+      scoreCount++;
+      const h = phash(bigCanvas);
+      const unique = keptHashes.every((eh) => hamming(h, eh) >= hashThresh);
+      if (unique) {
+        const copy = el("canvas", {});
+        copy.width = storeW;
+        copy.height = storeH;
+        copy.getContext("2d").drawImage(bigCanvas, 0, 0);
+        keptFrames.push({ canvas: copy, timestamp: timestamps[idx], selected: true });
+        keptHashes.push(h);
+      }
+    }
+
+    bar.style.width = `${(((idx + 1) / timestamps.length) * 100).toFixed(1)}%`;
+    if (idx % 5 === 0) await new Promise((r) => setTimeout(r, 0)); // UI 양보
+  }
+
+  URL.revokeObjectURL(video.src);
+
+  addLog(`악보 프레임 ${scoreCount}개 감지됨`);
+  addLog(
+    `고유 프레임 ${keptFrames.length}개 (중복 ${scoreCount - keptFrames.length}개 제거)`
+  );
+
+  if (keptFrames.length === 0) {
+    addLog("⚠️ 악보 프레임을 찾을 수 없습니다. 밝기 임계값을 조절해보세요.");
+    return;
+  }
+
+  addLog(`✅ 추출 완료! (고유 프레임 ${keptFrames.length}개)`);
+  state.frames = keptFrames;
+  state.appliedCrop = null;
+  state.individualCrops = {};
+  showResults();
+}
+
+// ──────────────────────────────────────────────
+// 이벤트 바인딩
+// ──────────────────────────────────────────────
+function bindEvents() {
+  // 슬라이더 값 표시
+  const bindRange = (id, out, fmt = (v) => v) => {
+    const s = $(id);
+    const o = $(out);
+    const update = () => (o.textContent = fmt(s.value));
+    s.addEventListener("input", update);
+    update();
+  };
+  bindRange("#frameInterval", "#frameIntervalVal", (v) => `${v}초`);
+  bindRange("#brightness", "#brightnessVal", (v) => `${v}%`);
+  bindRange("#hashThreshold", "#hashThresholdVal", (v) => v);
+
+  // 추출 시작
+  $("#extractBtn").addEventListener("click", async () => {
+    const file = $("#videoFile").files[0];
+    if (!file) {
+      alert("영상 파일을 먼저 선택해주세요.");
+      return;
+    }
+    const btn = $("#extractBtn");
+    btn.disabled = true;
+    btn.textContent = "추출 중...";
+    try {
+      await runExtraction(file);
+    } catch (e) {
+      console.error(e);
+      alert("추출 중 오류: " + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "🎼 악보 추출 시작";
+    }
+  });
+
+  // 크롭 드래그 + 숫자 입력
+  setupCropDrag();
+  ["Top", "Bottom", "Left", "Right"].forEach((k) => {
+    $(`#crop${k}`).addEventListener("change", (e) => {
+      state.pendingCrop[k.toLowerCase()] = clampPct(parseFloat(e.target.value) || 0);
+      syncCropInputs();
+      drawCropPreview();
+    });
+  });
+
+  // 전체 적용 / 초기화
+  $("#applyCrop").addEventListener("click", () => {
+    const p = state.pendingCrop;
+    state.appliedCrop = Object.values(p).some((v) => v > 0) ? { ...p } : null;
+    renderCropStatus();
+    renderGrid();
+  });
+  $("#resetCrop").addEventListener("click", () => {
+    state.appliedCrop = null;
+    state.individualCrops = {};
+    state.pendingCrop = { top: 0, bottom: 0, left: 0, right: 0 };
+    syncCropInputs();
+    drawCropPreview();
+    renderCropStatus();
+    renderGrid();
+  });
+
+  // 전체 선택 / 해제
+  $("#selectAll").addEventListener("click", () => {
+    state.frames.forEach((f) => (f.selected = true));
+    renderGrid();
+    updateExportSummary();
+  });
+  $("#deselectAll").addEventListener("click", () => {
+    state.frames.forEach((f) => (f.selected = false));
+    renderGrid();
+    updateExportSummary();
+  });
+
+  // 미리보기
+  $("#togglePreview").addEventListener("click", () => {
+    const box = $("#previewArea");
+    if (box.classList.contains("hidden")) {
+      box.innerHTML = "";
+      getCroppedImages().forEach((c, i) => {
+        box.appendChild(
+          el("figure", { style: "margin:0 0 12px" }, [
+            el("img", { src: c.toDataURL("image/png"), style: "max-width:100%;border:1px solid var(--border);border-radius:8px" }),
+            el("figcaption", { class: "log", text: `score_${String(i + 1).padStart(3, "0")}` }),
+          ])
+        );
+      });
+      box.classList.remove("hidden");
+    } else {
+      box.classList.add("hidden");
+    }
+  });
+
+  // 내보내기
+  $("#exportPng").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try {
+      await exportPngZip();
+    } finally {
+      e.target.disabled = false;
+    }
+  });
+  $("#exportAutoPdf").addEventListener("click", () => {
+    const m = parseFloat($("#pdfMargin").value) || 10;
+    const s = parseFloat($("#pdfSpacing").value) || 5;
+    exportAutoPdf(m, s);
+  });
+  $("#exportIndPdf").addEventListener("click", () => exportIndividualPdf());
+
+  // YouTube 안내: ytdown.to 링크 갱신
+  const ytInput = $("#ytUrl");
+  const ytLink = $("#ytLink");
+  const updateYt = () => {
+    const u = ytInput.value.trim();
+    ytLink.href = u
+      ? `https://app.ytdown.to/en35/?url=${encodeURIComponent(u)}`
+      : "https://app.ytdown.to/en35/";
+  };
+  ytInput.addEventListener("input", updateYt);
+  updateYt();
+}
+
+document.addEventListener("DOMContentLoaded", bindEvents);
