@@ -74,6 +74,7 @@ def download_youtube_video(
     cookiesfrombrowser: str | None = None,
     proxy: str | None = None,
     browser_compatible: bool = False,
+    info_cb=None,
 ) -> str:
     """yt-dlp로 유튜브 영상을 다운로드하고 저장된 파일 경로를 반환.
 
@@ -148,6 +149,8 @@ def download_youtube_video(
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
                 prepared = ydl.prepare_filename(info)
+            if info_cb is not None:
+                info_cb(info)
             return _resolve_downloaded_path(dst_dir, prepared)
         except Exception as e:  # noqa: BLE001
             last_err = e
@@ -157,3 +160,68 @@ def download_youtube_video(
             raise
 
     raise last_err if last_err else RuntimeError("영상 다운로드에 실패했습니다.")
+
+
+# ──────────────────────────────────────────────
+# 곡 이름 추출 / 파일 이름 정리 (docs/app.js 의 guessSongTitle 과 같은 규칙)
+# ──────────────────────────────────────────────
+_VIDEO_EXT_RE = re.compile(r"\.(mp4|webm|mkv|mov|avi|m4v|flv|wmv|3gp)$", re.IGNORECASE)
+_DOWNLOADER_RE = re.compile(
+    r"^\s*(?:ytdown|y2mate|ssyoutube|savefrom|ytmp3|ytmp4|yt1s|snapsave|"
+    r"loader|cobalt|9convert|x2download|ssstik)[\w.]*\s*[-_|]\s*",
+    re.IGNORECASE,
+)
+_YT_ID_TAIL_RE = re.compile(r"\s*[\[(][\w-]{11}[\])]\s*$")
+_RES_RE = re.compile(
+    r"[\s_\-]*[\[(]?\b(?:\d{3,4}p(?:60|50|30)?|4k|8k|hd|fhd|uhd)\b[\])]?",
+    re.IGNORECASE,
+)
+_DUP_SUFFIX_RE = re.compile(r"\s*\(\d{1,2}\)\s*$")
+_TAG_WORDS = (
+    "악보|합창악보|합창곡|합창|혼성합창|여성합창|남성합창|(?:혼성|여성|남성)?\\d부|동요|성가|찬양|"
+    "파트(?:연습|별)?|연습용?|가사|자막|반주|mr|ar|"
+    "satb|ssa|ssaa|ttbb|sa|tb|score|sheet\\s*music|sheet|lyrics?|practice|"
+    "official|audio|video|m/?v|full|ver\\.?|version|hd|4k|\\d{3,4}p"
+)
+_TAG_RE = re.compile(r"[\[(【「『{][^\])】」』}]*?(?:%s)[^\])】」』}]*[\])】」』}]" % _TAG_WORDS, re.IGNORECASE)
+_EDGE_WORD_RE = re.compile(
+    r"^(?:%s)(?:[\s\-_|·~:]+|$)|(?:^|[\s\-_|·~:]+)(?:%s)$" % (_TAG_WORDS, _TAG_WORDS),
+    re.IGNORECASE,
+)
+_SEP_EDGE_RE = re.compile(r"^[\s\-_|·~:.,]+|[\s\-_|·~:.,]+$")
+_UNSAFE_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def guess_song_title(name: str) -> str:
+    """영상 파일 이름/유튜브 제목에서 곡 이름을 추정한다.
+
+    예) "ytdown.to - [합창악보] 사랑으로 (SATB) 1080p.mp4" → "사랑으로"
+    추정이 실패하면 확장자만 뗀 원래 이름을 돌려준다.
+    """
+    if not name:
+        return ""
+    base = re.split(r"[\\/]", name.strip())[-1]
+    base = _VIDEO_EXT_RE.sub("", base)
+    original = base.replace("_", " ").strip()
+    t = _DOWNLOADER_RE.sub("", base)
+    t = t.replace("_", " ")
+    t = _YT_ID_TAIL_RE.sub("", t)
+    t = _DUP_SUFFIX_RE.sub("", t)
+    t = _TAG_RE.sub(" ", t)
+    t = _RES_RE.sub(" ", t)
+    t = re.sub(r"\s+", " ", t)
+    for _ in range(5):
+        before = t
+        t = _SEP_EDGE_RE.sub("", t)
+        t = _EDGE_WORD_RE.sub("", t)
+        if t == before:
+            break
+    t = re.sub(r"\s+", " ", t).strip()
+    return t or _SEP_EDGE_RE.sub("", original)
+
+
+def safe_filename(name: str, fallback: str = "악보") -> str:
+    """파일 이름으로 쓸 수 없는 문자를 정리한다."""
+    t = _UNSAFE_RE.sub("_", name or "")
+    t = re.sub(r"\s+", " ", t).strip().strip(".").strip()
+    return t[:100].strip() or fallback

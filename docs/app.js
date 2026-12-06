@@ -21,6 +21,7 @@ const state = {
   individualCrops: {}, // { index: {top,bottom,left,right} }
   pendingCrop: { top: 0, bottom: 0, left: 0, right: 0 },
   refImage: null,      // 크롭 기준 이미지 (첫 프레임 canvas)
+  sourceName: "",      // 영상 파일 이름 또는 YouTube 제목 (곡 이름 추정용)
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -53,6 +54,56 @@ function downloadBlob(blob, filename) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ──────────────────────────────────────────────
+// 곡 이름 추출 / 파일 이름 정리 (ytdl.py 의 guess_song_title 과 같은 규칙)
+// ──────────────────────────────────────────────
+const TAG_WORDS =
+  "악보|합창악보|합창곡|합창|혼성합창|여성합창|남성합창|(?:혼성|여성|남성)?\\d부|동요|성가|찬양|" +
+  "파트(?:연습|별)?|연습용?|가사|자막|반주|mr|ar|" +
+  "satb|ssa|ssaa|ttbb|sa|tb|score|sheet\\s*music|sheet|lyrics?|practice|" +
+  "official|audio|video|m/?v|full|ver\\.?|version|hd|4k|\\d{3,4}p";
+const VIDEO_EXT_RE = /\.(mp4|webm|mkv|mov|avi|m4v|flv|wmv|3gp)$/i;
+const DOWNLOADER_RE =
+  /^\s*(?:ytdown|y2mate|ssyoutube|savefrom|ytmp3|ytmp4|yt1s|snapsave|loader|cobalt|9convert|x2download|ssstik)[\w.]*\s*[-_|]\s*/i;
+const YT_ID_TAIL_RE = /\s*[\[(][\w-]{11}[\])]\s*$/;
+const RES_RE = /[\s_\-]*[\[(]?\b(?:\d{3,4}p(?:60|50|30)?|4k|8k|hd|fhd|uhd)\b[\])]?/gi;
+const DUP_SUFFIX_RE = /\s*\(\d{1,2}\)\s*$/;
+const TAG_RE = new RegExp(
+  `[\\[(【「『{][^\\])】」』}]*?(?:${TAG_WORDS})[^\\])】」』}]*[\\])】」』}]`,
+  "gi"
+);
+const EDGE_WORD_RE = new RegExp(
+  `^(?:${TAG_WORDS})(?:[\\s\\-_|·~:]+|$)|(?:^|[\\s\\-_|·~:]+)(?:${TAG_WORDS})$`,
+  "i"
+);
+const SEP_EDGE_RE = /^[\s\-_|·~:.,]+|[\s\-_|·~:.,]+$/g;
+
+function guessSongTitle(name) {
+  if (!name) return "";
+  let base = name.trim().split(/[\\/]/).pop().replace(VIDEO_EXT_RE, "");
+  const original = base.replace(/_/g, " ").trim();
+  let t = base.replace(DOWNLOADER_RE, "").replace(/_/g, " ");
+  t = t.replace(YT_ID_TAIL_RE, "").replace(DUP_SUFFIX_RE, "");
+  t = t.replace(TAG_RE, " ").replace(RES_RE, " ").replace(/\s+/g, " ");
+  for (let i = 0; i < 5; i++) {
+    const before = t;
+    t = t.replace(SEP_EDGE_RE, "").replace(EDGE_WORD_RE, "");
+    if (t === before) break;
+  }
+  t = t.replace(/\s+/g, " ").trim();
+  return t || original.replace(SEP_EDGE_RE, "");
+}
+
+function safeFilename(name, fallback = "악보") {
+  let t = (name || "").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_");
+  t = t.replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "").trim();
+  return t.slice(0, 100).trim() || fallback;
+}
+
+function exportBaseName() {
+  return safeFilename($("#exportName").value);
 }
 
 function dataURLToBase64(dataURL) {
@@ -278,13 +329,14 @@ function getCroppedImages() {
 // ──────────────────────────────────────────────
 async function exportPngZip() {
   const imgs = getCroppedImages();
+  const base = exportBaseName();
   const zip = new JSZip();
   imgs.forEach((c, i) => {
-    const name = `score_${String(i + 1).padStart(3, "0")}.png`;
+    const name = `${base}_${String(i + 1).padStart(3, "0")}.png`;
     zip.file(name, dataURLToBase64(c.toDataURL("image/png")), { base64: true });
   });
   const blob = await zip.generateAsync({ type: "blob" });
-  downloadBlob(blob, "score_images.zip");
+  downloadBlob(blob, `${base}.zip`);
 }
 
 function exportAutoPdf(marginMm, spacingMm) {
@@ -305,7 +357,7 @@ function exportAutoPdf(marginMm, spacingMm) {
     pdf.addImage(c.toDataURL("image/png"), "PNG", marginMm, y, dispW, dispH);
     y += dispH + spacingMm;
   });
-  pdf.save("score_auto_layout.pdf");
+  pdf.save(`${exportBaseName()}.pdf`);
 }
 
 function exportIndividualPdf() {
@@ -332,7 +384,7 @@ function exportIndividualPdf() {
     const y = (pageH - dispH) / 2;
     pdf.addImage(c.toDataURL("image/png"), "PNG", x, y, dispW, dispH);
   });
-  pdf.save("score_individual.pdf");
+  pdf.save(`${exportBaseName()}_개별.pdf`);
 }
 
 // ──────────────────────────────────────────────
@@ -556,6 +608,8 @@ function showResults() {
   renderGrid();
   updateExportSummary();
   $("#resultCount").textContent = `추출된 악보 프레임 (${state.frames.length}개)`;
+  // 내보내기 파일 이름 기본값 = 영상 이름에서 추정한 곡 이름
+  $("#exportName").value = guessSongTitle(state.sourceName);
   $("#resultsSection").scrollIntoView({ behavior: "smooth" });
 }
 
@@ -680,6 +734,7 @@ async function downloadViaHelper(url, maxHeight, ui) {
 
   ui.setProgress(1);
   ui.addLog(`다운로드 완료 (${(job.size / 1024 / 1024).toFixed(1)} MB)`);
+  state.sourceName = job.title || "";
   const fileRes = await fetch(`${api}/jobs/${job.id}/file`);
   if (!fileRes.ok) throw new Error("다운로드된 영상을 가져오지 못했습니다.");
   return await fileRes.blob();
@@ -687,6 +742,7 @@ async function downloadViaHelper(url, maxHeight, ui) {
 
 async function runFromYoutube(url) {
   const ui = statusUI(true);
+  state.sourceName = "";
   if (!helper.base && !(await detectHelper())) {
     ui.addLog("❌ 로컬 도우미를 찾을 수 없습니다. 위 안내에 따라 도우미를 실행해주세요.");
     return;
@@ -860,7 +916,10 @@ function bindEvents() {
     btn.textContent = "추출 중...";
     try {
       if (useUrl) await runFromYoutube(url);
-      else await runExtraction(file);
+      else {
+        state.sourceName = file.name;
+        await runExtraction(file);
+      }
     } catch (e) {
       console.error(e);
       alert("추출 중 오류: " + e.message);

@@ -16,7 +16,14 @@ from fpdf import FPDF
 from PIL import Image, ImageDraw
 from streamlit_cropper import st_cropper
 
-from ytdl import _is_bot_block, _is_drm, download_youtube_video, is_valid_youtube_url
+from ytdl import (
+    _is_bot_block,
+    _is_drm,
+    download_youtube_video,
+    guess_song_title,
+    is_valid_youtube_url,
+    safe_filename,
+)
 
 # ──────────────────────────────────────────────
 # 페이지 설정
@@ -34,7 +41,8 @@ def _init_state():
         "selected": [],
         "individual_crops": {},
         "applied_crop": None,       # 전체 적용된 크롭 값
-        "show_preview": False,       # 최종 미리보기 표시 여부
+        "show_preview": False,
+        "export_name": "",          # 내보내기 파일 이름 (곡 이름)       # 최종 미리보기 표시 여부
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -170,14 +178,14 @@ def create_crop_preview(img: Image.Image, top: float, bottom: float, left: float
     return preview.convert("RGB")
 
 
-def create_png_zip(images: list[Image.Image]) -> bytes:
+def create_png_zip(images: list[Image.Image], base_name: str = "score") -> bytes:
     """PNG ZIP 생성."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for i, img in enumerate(images):
             img_buf = io.BytesIO()
             img.save(img_buf, format="PNG")
-            zf.writestr(f"score_{i + 1:03d}.png", img_buf.getvalue())
+            zf.writestr(f"{base_name}_{i + 1:03d}.png", img_buf.getvalue())
     return buf.getvalue()
 
 
@@ -380,6 +388,8 @@ if extract_btn:
                     def _on_progress(ratio, phase):
                         dl_progress.progress(ratio)
 
+                    video_title = {"title": ""}
+
                     try:
                         video_path = download_youtube_video(
                             youtube_url.strip(),
@@ -387,7 +397,9 @@ if extract_btn:
                             max_res,
                             _on_progress,
                             proxy=proxy_url.strip() or None,
+                            info_cb=lambda info: video_title.update(title=info.get("title") or ""),
                         )
+                        source_name = video_title["title"]
                         size_mb = os.path.getsize(video_path) / (1024 * 1024)
                         st.write(f"다운로드 완료 ({size_mb:.1f} MB)")
                     except Exception as e:
@@ -423,6 +435,7 @@ if extract_btn:
                         st.stop()
                 else:
                     st.write("영상 파일을 준비하고 있습니다...")
+                    source_name = uploaded_video.name
                     video_ext = os.path.splitext(uploaded_video.name)[1] or ".mp4"
                     video_path = os.path.join(tmp_dir, f"video{video_ext}")
                     with open(video_path, "wb") as vf:
@@ -475,6 +488,10 @@ if extract_btn:
             st.session_state.individual_crops = {}
             st.session_state.applied_crop = None
             st.session_state.show_preview = False
+            # 내보내기 파일 이름 기본값 = 영상 이름에서 추정한 곡 이름
+            st.session_state.export_name = guess_song_title(source_name)
+            for _k in ("_png_data", "_auto_pdf_data", "_ind_pdf_data"):
+                st.session_state.pop(_k, None)
 
         finally:
             import shutil
@@ -650,6 +667,14 @@ if st.session_state.extracted_frames:
     else:
         st.info(f"선택된 프레임: {selected_count}개")
 
+        export_name = st.text_input(
+            "파일 이름 (곡 이름)",
+            key="export_name",
+            placeholder="예: 사랑으로",
+            help="영상 이름에서 곡 이름을 자동으로 추정했습니다. 원하는 이름으로 바꿀 수 있습니다.",
+        )
+        base_name = safe_filename(export_name)
+
         # 최종 미리보기 (버튼으로 토글)
         if st.button("👀 최종 미리보기 보기/숨기기", width="stretch"):
             st.session_state.show_preview = not st.session_state.show_preview
@@ -676,12 +701,12 @@ if st.session_state.extracted_frames:
                         frames, st.session_state.selected,
                         st.session_state.applied_crop, st.session_state.individual_crops,
                     )
-                    st.session_state["_png_data"] = create_png_zip(imgs)
+                    st.session_state["_png_data"] = create_png_zip(imgs, base_name)
             if st.session_state.get("_png_data"):
                 st.download_button(
                     "⬇️ PNG ZIP 다운로드",
                     data=st.session_state["_png_data"],
-                    file_name="score_images.zip",
+                    file_name=f"{base_name}.zip",
                     mime="application/zip",
                     width="stretch",
                 )
@@ -701,7 +726,7 @@ if st.session_state.extracted_frames:
                 st.download_button(
                     "⬇️ 자동 배치 PDF 다운로드",
                     data=st.session_state["_auto_pdf_data"],
-                    file_name="score_auto_layout.pdf",
+                    file_name=f"{base_name}.pdf",
                     mime="application/pdf",
                     width="stretch",
                 )
@@ -719,7 +744,7 @@ if st.session_state.extracted_frames:
                 st.download_button(
                     "⬇️ 개별 PDF 다운로드",
                     data=st.session_state["_ind_pdf_data"],
-                    file_name="score_individual.pdf",
+                    file_name=f"{base_name}_개별.pdf",
                     mime="application/pdf",
                     width="stretch",
                 )
