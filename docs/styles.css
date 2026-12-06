@@ -241,3 +241,36 @@ hr {
   .layout { grid-template-columns: 1fr; }
   .sidebar { position: static; height: auto; }
 }
+
+/* 입력 방식 전환 */
+.seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.seg-btn {
+  padding: 7px 8px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.seg-btn.active { background: var(--accent-2); color: #fff; }
+
+.sidebar .notice { font-size: 13px; }
+.steps { margin: 10px 0; padding-left: 18px; font-size: 13px; }
+.steps li { margin-bottom: 4px; }
+.steps code {
+  padding: 1px 5px;
+  background: var(--panel-2);
+  border-radius: 4px;
+  font-size: 12px;
+}

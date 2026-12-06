@@ -19,41 +19,74 @@
       <aside class="sidebar">
         <h1>🎵 악보 추출기</h1>
         <p class="subtitle">
-          영상 파일을 올리면 악보 프레임을 자동 추출합니다. 모든 처리는
-          브라우저 안에서 이루어집니다.
+          YouTube 링크를 넣거나 영상 파일을 올리면 악보 프레임을 자동 추출합니다.
+          모든 처리는 내 PC 안에서 이루어집니다.
         </p>
 
-        <div class="field">
-          <label for="videoFile">영상 파일 업로드</label>
-          <input
-            type="file"
-            id="videoFile"
-            accept="video/mp4,video/webm,video/quicktime,video/*"
-          />
-          <div class="hint">mp4 / webm / mov 권장 (브라우저가 디코딩 가능한 형식)</div>
+        <div class="seg" role="tablist">
+          <button type="button" class="seg-btn active" data-mode="url" role="tab">YouTube 링크</button>
+          <button type="button" class="seg-btn" data-mode="file" role="tab">파일 업로드</button>
         </div>
 
-        <details style="margin-bottom: 16px">
-          <summary style="cursor: pointer; color: var(--accent-2); font-size: 13px">
-            YouTube 링크로 받고 싶다면?
-          </summary>
-          <div class="hint" style="margin-top: 8px">
-            브라우저만으로는 YouTube 영상을 직접 받을 수 없습니다. 아래에서 링크를
-            넣고 외부 다운로더로 받은 뒤, 위 <b>파일 업로드</b>로 올려주세요.
-          </div>
-          <div class="field" style="margin-top: 8px">
+        <!-- YouTube 링크 입력 -->
+        <div id="urlPane">
+          <div class="field">
+            <label for="ytUrl">YouTube URL</label>
             <input type="text" id="ytUrl" placeholder="https://www.youtube.com/watch?v=..." />
           </div>
-          <a
-            id="ytLink"
-            class="btn small"
-            style="width: 100%"
-            href="https://app.ytdown.to/en35/"
-            target="_blank"
-            rel="noopener"
-            >⬇️ ytdown.to에서 받기</a
-          >
-        </details>
+          <div class="field">
+            <label for="maxRes">다운로드 최대 해상도</label>
+            <select id="maxRes">
+              <option value="480">480p</option>
+              <option value="720">720p</option>
+              <option value="1080" selected>1080p</option>
+              <option value="1440">1440p</option>
+              <option value="2160">2160p</option>
+            </select>
+            <div class="hint">악보 글자가 선명하려면 720p 이상을 권장합니다.</div>
+          </div>
+
+          <div id="helperOk" class="notice ok hidden"></div>
+          <div id="helperMissing" class="notice warn hidden">
+            <b>링크 바로 추출에는 로컬 도우미가 필요합니다.</b>
+            <div class="hint" style="margin-top: 6px">
+              브라우저는 YouTube 영상을 직접 받을 수 없어, 내 PC에서 실행되는 작은
+              도우미(yt-dlp)가 대신 받아줍니다. 한 번만 실행해 두면 됩니다.
+            </div>
+            <ol class="steps">
+              <li>
+                <a href="https://github.com/Denny-Hwang/Music_note_maker" target="_blank" rel="noopener">저장소</a>를
+                내려받습니다 (Code → Download ZIP).
+              </li>
+              <li>
+                <code>run_local.bat</code>(Windows) 또는 <code>run_local.sh</code>(macOS/Linux)를
+                실행합니다.
+              </li>
+              <li>자동으로 열리는 페이지에서 링크를 넣고 추출합니다.</li>
+            </ol>
+            <button type="button" class="btn small ghost" id="helperRetry">🔄 도우미 다시 확인</button>
+            <div class="hint" style="margin-top: 10px">
+              설치 없이 쓰려면:
+              <a id="ytLink" href="https://app.ytdown.to/en35/" target="_blank" rel="noopener"
+                >ytdown.to에서 받기</a
+              >
+              → 받은 파일을 <b>파일 업로드</b>로 올려주세요.
+            </div>
+          </div>
+        </div>
+
+        <!-- 파일 업로드 -->
+        <div id="filePane" class="hidden">
+          <div class="field">
+            <label for="videoFile">영상 파일 업로드</label>
+            <input
+              type="file"
+              id="videoFile"
+              accept="video/mp4,video/webm,video/quicktime,video/*"
+            />
+            <div class="hint">mp4 / webm / mov 권장 (브라우저가 디코딩 가능한 형식)</div>
+          </div>
+        </div>
 
         <hr />
         <h1 style="font-size: 15px">추출 설정</h1>
@@ -88,8 +121,7 @@
       <main class="main">
         <h2>합창 악보 추출기</h2>
         <p class="caption">
-          악보 영상 업로드 → 악보 프레임 추출 → 크롭 → PDF/PNG 내보내기 · 서버 없이
-          브라우저에서 동작
+          YouTube 링크 또는 영상 업로드 → 악보 프레임 추출 → 크롭 → PDF/PNG 내보내기
         </p>
 
         <div id="resultsSection" class="hidden">
@@ -188,8 +220,8 @@
 
         <p class="footer-note">
           ⚠️ 추출한 악보의 저작권 책임은 사용자에게 있습니다. 개인 연습·학습 목적으로만
-          사용하세요. · 이 페이지는 어떤 데이터도 서버로 전송하지 않으며, 모든 처리는
-          여러분의 브라우저 안에서만 이루어집니다.
+          사용하세요. · 이 페이지는 어떤 데이터도 외부 서버로 전송하지 않으며, 모든 처리는
+          여러분의 PC(브라우저와 로컬 도우미) 안에서만 이루어집니다.
         </p>
       </main>
     </div>
