@@ -4,8 +4,9 @@
  * 영상 업로드 → 프레임 추출 → 악보 감지 → 중복 제거 → 크롭 → PDF/PNG 내보내기
  *
  * Streamlit 버전(app.py)의 로직을 클라이언트 JS로 이식한 것입니다.
- * yt-dlp 기반 YouTube 자동 다운로드는 서버가 필요하므로,
- * 외부 다운로더 안내 + 파일 업로드로 대체합니다.
+ * YouTube 링크는 브라우저가 직접 받을 수 없으므로, 내 PC에서 실행되는
+ * 로컬 도우미(local_server.py, yt-dlp)가 받아서 넘겨줍니다.
+ * 도우미가 없으면 외부 다운로더 안내 + 파일 업로드로 대체합니다.
  */
 
 const MAX_STORE_W = 1280; // 저장 프레임 최대 가로 폭 (메모리·품질 균형)
@@ -561,20 +562,152 @@ function showResults() {
 // ──────────────────────────────────────────────
 // 메인 추출 파이프라인
 // ──────────────────────────────────────────────
-async function runExtraction(file) {
+// 진행 상태 표시 (reset=true 면 로그를 비우고 새로 시작)
+function statusUI(reset) {
+  const bar = $("#progressBar > div");
+  const log = $("#statusLog");
+  $("#statusBox").classList.remove("hidden");
+  if (reset) log.textContent = "";
+  bar.style.width = "0%";
+  return {
+    addLog: (m) => {
+      log.textContent += m + "\n";
+    },
+    setProgress: (ratio) => {
+      bar.style.width = `${(Math.min(1, Math.max(0, ratio)) * 100).toFixed(1)}%`;
+    },
+  };
+}
+
+// ──────────────────────────────────────────────
+// 로컬 도우미 (local_server.py) 연동 - YouTube 링크 다운로드
+// ──────────────────────────────────────────────
+const HELPER_APP_ID = "music-note-maker";
+const HELPER_DEFAULT = "http://127.0.0.1:8765";
+const YT_RE =
+  /^https?:\/\/(?:(?:www\.|m\.|music\.)?youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/|live\/)|youtu\.be\/)[\w-]+/i;
+
+const helper = { base: null, version: "" };
+
+function isYoutubeUrl(u) {
+  return YT_RE.test(u.trim());
+}
+
+async function probeHelper(base) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2000);
+  try {
+    const res = await fetch(`${base}/api/health`, { signal: ctrl.signal, cache: "no-store" });
+    if (!res.ok) return null;
+    const info = await res.json();
+    return info.app === HELPER_APP_ID ? info : null;
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 도우미가 이 페이지를 직접 서빙 중이면 같은 origin, 아니면(GitHub Pages 등) 기본 포트 확인
+async function detectHelper() {
+  const candidates = [];
+  if (["127.0.0.1", "localhost"].includes(location.hostname)) candidates.push(location.origin);
+  if (!candidates.includes(HELPER_DEFAULT)) candidates.push(HELPER_DEFAULT);
+
+  helper.base = null;
+  for (const base of candidates) {
+    const info = await probeHelper(base);
+    if (info) {
+      helper.base = base;
+      helper.version = info.ytdlp || "";
+      break;
+    }
+  }
+  renderHelperStatus();
+  return helper.base !== null;
+}
+
+function renderHelperStatus() {
+  const ok = $("#helperOk");
+  const missing = $("#helperMissing");
+  ok.classList.toggle("hidden", !helper.base);
+  missing.classList.toggle("hidden", !!helper.base);
+  if (helper.base) {
+    ok.textContent =
+      "✅ 로컬 도우미 연결됨 — 링크만 넣고 추출을 시작하세요." +
+      (helper.version ? ` (yt-dlp ${helper.version})` : "");
+  }
+}
+
+function describeDownloadError(job) {
+  switch (job.error_kind) {
+    case "bot":
+      return "YouTube가 접근을 차단했습니다(봇 확인 요구). 잠시 후 다시 시도하거나, 도우미를 --cookies-from-browser 옵션으로 실행해보세요.";
+    case "drm":
+      return "DRM으로 보호된 영상입니다. 이런 영상은 어떤 다운로더로도 받을 수 없습니다.";
+    case "unavailable":
+      return "비공개이거나 사용할 수 없는 영상입니다. 다른 링크를 사용해주세요.";
+    default:
+      return "영상 다운로드 실패: " + (job.error || "알 수 없는 오류");
+  }
+}
+
+async function downloadViaHelper(url, maxHeight, ui) {
+  const api = `${helper.base}/api`;
+  let res;
+  try {
+    res = await fetch(`${api}/download`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, max_height: maxHeight }),
+    });
+  } catch (e) {
+    helper.base = null;
+    renderHelperStatus();
+    throw new Error("로컬 도우미에 연결할 수 없습니다. 도우미가 실행 중인지 확인해주세요.");
+  }
+  let job = await res.json();
+  if (!res.ok) throw new Error(job.error || "다운로드를 시작할 수 없습니다.");
+
+  while (job.status === "downloading") {
+    ui.setProgress(job.progress);
+    await new Promise((r) => setTimeout(r, 500));
+    const poll = await fetch(`${api}/jobs/${job.id}`, { cache: "no-store" });
+    job = await poll.json();
+    if (!poll.ok) throw new Error(job.error || "다운로드 상태를 확인할 수 없습니다.");
+  }
+  if (job.status === "error") throw new Error(describeDownloadError(job));
+
+  ui.setProgress(1);
+  ui.addLog(`다운로드 완료 (${(job.size / 1024 / 1024).toFixed(1)} MB)`);
+  const fileRes = await fetch(`${api}/jobs/${job.id}/file`);
+  if (!fileRes.ok) throw new Error("다운로드된 영상을 가져오지 못했습니다.");
+  return await fileRes.blob();
+}
+
+async function runFromYoutube(url) {
+  const ui = statusUI(true);
+  if (!helper.base && !(await detectHelper())) {
+    ui.addLog("❌ 로컬 도우미를 찾을 수 없습니다. 위 안내에 따라 도우미를 실행해주세요.");
+    return;
+  }
+  ui.addLog("YouTube 영상을 다운로드하는 중...");
+  let blob;
+  try {
+    blob = await downloadViaHelper(url, parseInt($("#maxRes").value, 10), ui);
+  } catch (e) {
+    ui.addLog("❌ " + e.message);
+    return;
+  }
+  await runExtraction(blob, { append: true });
+}
+
+async function runExtraction(file, { append = false } = {}) {
   const interval = parseFloat($("#frameInterval").value);
   const brightness = parseInt($("#brightness").value, 10) / 100;
   const hashThresh = parseInt($("#hashThreshold").value, 10);
 
-  const statusBox = $("#statusBox");
-  const bar = $("#progressBar > div");
-  const log = $("#statusLog");
-  statusBox.classList.remove("hidden");
-  log.textContent = "";
-  bar.style.width = "0%";
-  const addLog = (m) => {
-    log.textContent += m + "\n";
-  };
+  const { addLog, setProgress } = statusUI(!append);
 
   let video;
   try {
@@ -644,7 +777,7 @@ async function runExtraction(file) {
       }
     }
 
-    bar.style.width = `${(((idx + 1) / timestamps.length) * 100).toFixed(1)}%`;
+    setProgress((idx + 1) / timestamps.length);
     if (idx % 5 === 0) await new Promise((r) => setTimeout(r, 0)); // UI 양보
   }
 
@@ -671,6 +804,32 @@ async function runExtraction(file) {
 // 이벤트 바인딩
 // ──────────────────────────────────────────────
 function bindEvents() {
+  // 입력 방식 전환 (YouTube 링크 / 파일 업로드)
+  let inputMode = "url";
+  $$(".seg-btn").forEach((b) =>
+    b.addEventListener("click", () => {
+      inputMode = b.dataset.mode;
+      $$(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+      $("#urlPane").classList.toggle("hidden", inputMode !== "url");
+      $("#filePane").classList.toggle("hidden", inputMode !== "file");
+    })
+  );
+
+  // 로컬 도우미 감지
+  detectHelper();
+  $("#helperRetry").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    await detectHelper();
+    e.target.disabled = false;
+  });
+  // 도우미를 나중에 켜고 돌아왔을 때 자동으로 다시 확인
+  window.addEventListener("focus", () => {
+    if (!helper.base) detectHelper();
+  });
+  $("#ytUrl").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("#extractBtn").click();
+  });
+
   // 슬라이더 값 표시
   const bindRange = (id, out, fmt = (v) => v) => {
     const s = $(id);
@@ -685,8 +844,14 @@ function bindEvents() {
 
   // 추출 시작
   $("#extractBtn").addEventListener("click", async () => {
+    const useUrl = inputMode === "url";
+    const url = $("#ytUrl").value.trim();
     const file = $("#videoFile").files[0];
-    if (!file) {
+    if (useUrl && !isYoutubeUrl(url)) {
+      alert("유효한 YouTube 링크를 입력해주세요.");
+      return;
+    }
+    if (!useUrl && !file) {
       alert("영상 파일을 먼저 선택해주세요.");
       return;
     }
@@ -694,7 +859,8 @@ function bindEvents() {
     btn.disabled = true;
     btn.textContent = "추출 중...";
     try {
-      await runExtraction(file);
+      if (useUrl) await runFromYoutube(url);
+      else await runExtraction(file);
     } catch (e) {
       console.error(e);
       alert("추출 중 오류: " + e.message);
@@ -778,7 +944,7 @@ function bindEvents() {
   });
   $("#exportIndPdf").addEventListener("click", () => exportIndividualPdf());
 
-  // YouTube 안내: ytdown.to 링크 갱신
+  // 도우미 없이 쓰는 경우: ytdown.to 링크 갱신
   const ytInput = $("#ytUrl");
   const ytLink = $("#ytLink");
   const updateYt = () => {
