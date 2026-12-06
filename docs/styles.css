@@ -321,3 +321,42 @@ hr {
   border-radius: 4px;
   font-size: 12px;
 }
+
+/* 구간 다시 추출 */
+.rescan-btns { display: flex; gap: 8px; }
+.link-btn {
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  color: var(--accent-2);
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.link-btn:hover { text-decoration: underline; }
+.badge {
+  padding: 1px 6px;
+  font-size: 11px;
+  color: var(--warn);
+  border: 1px solid rgba(255,176,32,.45);
+  border-radius: 99px;
+}
+.rescan-body {
+  flex: 1;
+  overflow: auto;
+  padding: 16px;
+  background: var(--bg);
+}
+.rescan-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.rescan-form .field { margin: 0; width: 140px; }
+.rescan-form .btn { width: auto; }
+.check-inline { display: flex; align-items: center; gap: 6px; font-size: 13px; padding-bottom: 8px; }
+#rsStatus { margin-bottom: 12px; }
+#rsList { --thumb: 280px; }
+#rsList .frame-card img { cursor: pointer; }

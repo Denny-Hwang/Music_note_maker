@@ -43,33 +43,63 @@ def ghost_score(frame_bgr: np.ndarray) -> float:
     return 1.0 - dark / ink
 
 
-def remove_duplicates(
-    frames: list[tuple[np.ndarray, float]], threshold: int, interval: float = 1.0
-) -> list[tuple[np.ndarray, float]]:
-    """perceptual hash 로 중복 제거 + 전환(겹침) 프레임 배제."""
-    entries: list[dict] = []
+class Deduper:
+    """프레임을 하나씩 받아 같은 페이지끼리 묶는다 (스트리밍용).
 
-    for frame, ts in frames:
+    add() 로 분석한 프레임을 넣고, 직전 분석 프레임과 사실상 같은 프레임은
+    repeat() 로 해시 계산 없이 묶음 횟수만 올린다.
+    """
+
+    def __init__(self, threshold: int, interval: float = 1.0):
+        self.threshold = threshold
+        self.interval = interval
+        self.entries: list[dict] = []
+        self._last: dict | None = None  # 마지막으로 add() 된 프레임이 들어간 묶음
+
+    def add(self, frame: np.ndarray, ts: float) -> None:
         h = imagehash.phash(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
         g = ghost_score(frame)
 
-        best, best_d = None, threshold
-        for e in entries:
+        best, best_d = None, self.threshold
+        for e in self.entries:
             d = h - e["hash"]
             if d < best_d:
                 best, best_d = e, d
 
         if best is None:
-            entries.append({"frame": frame, "ts": ts, "hash": h, "ghost": g,
-                            "first": ts, "last": ts, "count": 1})
-            continue
+            best = {"frame": frame, "ts": ts, "hash": h, "ghost": g,
+                    "first": ts, "last": ts, "count": 1}
+            self.entries.append(best)
+        else:
+            best["count"] += 1
+            best["last"] = ts
+            if g < best["ghost"] - REPLACE_MARGIN:
+                best.update(frame=frame, ts=ts, hash=h, ghost=g)
+        self._last = best
 
-        best["count"] += 1
-        best["last"] = ts
-        if g < best["ghost"] - REPLACE_MARGIN:
-            best.update(frame=frame, ts=ts, hash=h, ghost=g)
+    def repeat(self, ts: float) -> None:
+        """직전 add() 프레임과 같은 화면이 다시 나옴."""
+        if self._last is not None:
+            self._last["count"] += 1
+            self._last["last"] = ts
 
-    return [(e["frame"], e["ts"]) for e in drop_transition_entries(entries, interval, threshold)]
+    @property
+    def raw_count(self) -> int:
+        return len(self.entries)
+
+    def result(self) -> list[tuple[np.ndarray, float]]:
+        kept = drop_transition_entries(self.entries, self.interval, self.threshold)
+        return [(e["frame"], e["ts"]) for e in kept]
+
+
+def remove_duplicates(
+    frames: list[tuple[np.ndarray, float]], threshold: int, interval: float = 1.0
+) -> list[tuple[np.ndarray, float]]:
+    """perceptual hash 로 중복 제거 + 전환(겹침) 프레임 배제."""
+    d = Deduper(threshold, interval)
+    for frame, ts in frames:
+        d.add(frame, ts)
+    return d.result()
 
 
 def drop_transition_entries(entries: list[dict], interval: float, threshold: int) -> list[dict]:

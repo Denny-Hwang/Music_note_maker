@@ -210,10 +210,22 @@
                 </div>
               </div>
 
+              <div class="field" style="max-width: 420px">
+                <label for="exportQuality">화질 / 용량</label>
+                <select id="exportQuality">
+                  <option value="original">원본 (PNG, 용량 큼)</option>
+                  <option value="high">고화질 (컬러 JPEG, 가로 2000px)</option>
+                  <option value="standard" selected>보통 · 권장 (흑백 JPEG, 가로 1600px)</option>
+                  <option value="small">작게 (흑백 JPEG, 가로 1200px)</option>
+                </select>
+                <div class="hint">악보는 흑백 JPEG로도 충분히 선명합니다. 컬러가 필요하면 고화질을 고르세요.</div>
+              </div>
+              <div id="exportInfo" class="notice ok hidden"></div>
+
               <div class="export-grid">
                 <div class="export-col">
-                  <h4>📦 PNG ZIP</h4>
-                  <button class="btn" id="exportPng">PNG ZIP 다운로드</button>
+                  <h4>📦 이미지 ZIP</h4>
+                  <button class="btn" id="exportPng">이미지 ZIP 다운로드</button>
                 </div>
                 <div class="export-col">
                   <h4>📄 A4 PDF (자동 배치)</h4>
@@ -245,6 +257,41 @@
           여러분의 PC(브라우저와 로컬 도우미) 안에서만 이루어집니다.
         </p>
       </main>
+    </div>
+
+    <!-- 누락된 구간 다시 추출 -->
+    <div id="rescanDlg" class="lightbox hidden" role="dialog" aria-modal="true">
+      <div class="lb-bar">
+        <span id="rsTitle">구간 다시 추출</span>
+        <button class="btn small ghost" id="rsClose" aria-label="닫기">✕</button>
+      </div>
+      <div class="rescan-body">
+        <div class="rescan-form">
+          <div class="field">
+            <label for="rsStart">시작 (초)</label>
+            <input type="number" id="rsStart" min="0" step="0.1" />
+          </div>
+          <div class="field">
+            <label for="rsEnd">끝 (초)</label>
+            <input type="number" id="rsEnd" min="0" step="0.1" />
+          </div>
+          <div class="field">
+            <label for="rsInterval">확인 간격</label>
+            <select id="rsInterval">
+              <option value="0.25">0.25초 (가장 촘촘)</option>
+              <option value="0.5" selected>0.5초</option>
+              <option value="1">1초</option>
+            </select>
+          </div>
+          <label class="sel check-inline">
+            <input type="checkbox" id="rsOnlyScore" checked /> 악보로 보이는 화면만
+          </label>
+          <button class="btn primary small" id="rsFind">🔎 후보 찾기</button>
+          <button class="btn small" id="rsAdd" disabled>➕ 선택한 프레임 추가</button>
+        </div>
+        <div class="hint" id="rsStatus"></div>
+        <div class="frame-grid" id="rsList"></div>
+      </div>
     </div>
 
     <!-- 프레임 크게 보기 -->

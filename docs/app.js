@@ -22,6 +22,8 @@ const state = {
   pendingCrop: { top: 0, bottom: 0, left: 0, right: 0 },
   refImage: null,      // 크롭 기준 이미지 (첫 프레임 canvas)
   sourceName: "",      // 영상 파일 이름 또는 YouTube 제목 (곡 이름 추정용)
+  source: null,        // 추출에 쓴 영상 File/Blob (구간 다시 추출용)
+  duration: 0,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -396,25 +398,87 @@ function getCroppedImages() {
 // ──────────────────────────────────────────────
 // 내보내기 (PNG ZIP, A4 PDF)
 // ──────────────────────────────────────────────
+// 화질/용량 설정 (exporter.py 의 QUALITY_PRESETS 와 동일)
+// 악보는 대부분 흑백이라 흑백 JPEG 로 저장하면 글자 선명도는 유지하면서 용량이 크게 준다.
+const EXPORT_QUALITY = {
+  original: { maxW: null, gray: false, jpeg: null },
+  high: { maxW: 2000, gray: false, jpeg: 0.92 },
+  standard: { maxW: 1600, gray: true, jpeg: 0.85 },
+  small: { maxW: 1200, gray: true, jpeg: 0.75 },
+};
+
+function exportQuality() {
+  return EXPORT_QUALITY[$("#exportQuality").value] || EXPORT_QUALITY.standard;
+}
+
+// 캔버스 → { dataURL, format, ext } (화질 설정 적용)
+function encodeForExport(canvas, q) {
+  let c = canvas;
+  if ((q.maxW && canvas.width > q.maxW) || q.gray) {
+    const w = q.maxW && canvas.width > q.maxW ? q.maxW : canvas.width;
+    const h = Math.round((canvas.height * w) / canvas.width);
+    c = el("canvas", {});
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(canvas, 0, 0, w, h);
+    if (q.gray) {
+      const img = ctx.getImageData(0, 0, w, h);
+      const d = img.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const g = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) | 0;
+        d[i] = d[i + 1] = d[i + 2] = g;
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+  }
+  if (q.jpeg == null) return { dataURL: c.toDataURL("image/png"), format: "PNG", ext: "png" };
+  return { dataURL: c.toDataURL("image/jpeg", q.jpeg), format: "JPEG", ext: "jpg" };
+}
+
+function formatSize(bytes) {
+  return bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1e3))} KB`;
+}
+
+function showExportInfo(filename, bytes) {
+  const box = $("#exportInfo");
+  box.textContent = `💾 ${filename} 저장 (${formatSize(bytes)})`;
+  box.classList.remove("hidden");
+}
+
 async function exportPngZip() {
   const imgs = getCroppedImages();
   const base = exportBaseName();
+  const q = exportQuality();
   const zip = new JSZip();
   imgs.forEach((c, i) => {
-    const name = `${base}_${String(i + 1).padStart(3, "0")}.png`;
-    zip.file(name, dataURLToBase64(c.toDataURL("image/png")), { base64: true });
+    const enc = encodeForExport(c, q);
+    const name = `${base}_${String(i + 1).padStart(3, "0")}.${enc.ext}`;
+    zip.file(name, dataURLToBase64(enc.dataURL), { base64: true });
   });
   const blob = await zip.generateAsync({ type: "blob" });
   downloadBlob(blob, `${base}.zip`);
+  showExportInfo(`${base}.zip`, blob.size);
+}
+
+// PNG 는 jsPDF 기본값이 무압축이라 매우 커지므로 압축 지정
+const PDF_PNG_COMPRESSION = "MEDIUM";
+
+function savePdf(pdf, filename) {
+  const blob = pdf.output("blob");
+  downloadBlob(blob, filename);
+  showExportInfo(filename, blob.size);
 }
 
 function exportAutoPdf(marginMm, spacingMm) {
   const { jsPDF } = window.jspdf;
-  const pdf = new jsPDF({ unit: "mm", format: "a4" });
+  const pdf = new jsPDF({ unit: "mm", format: "a4", compress: true });
   const pageW = 210;
   const pageH = 297;
   const contentW = pageW - 2 * marginMm;
   let y = marginMm;
+  const q = exportQuality();
   const imgs = getCroppedImages();
   imgs.forEach((c) => {
     const dispW = contentW;
@@ -423,20 +487,22 @@ function exportAutoPdf(marginMm, spacingMm) {
       pdf.addPage();
       y = marginMm;
     }
-    pdf.addImage(c.toDataURL("image/png"), "PNG", marginMm, y, dispW, dispH);
+    const enc = encodeForExport(c, q);
+    pdf.addImage(enc.dataURL, enc.format, marginMm, y, dispW, dispH, undefined, PDF_PNG_COMPRESSION);
     y += dispH + spacingMm;
   });
-  pdf.save(`${exportBaseName()}.pdf`);
+  savePdf(pdf, `${exportBaseName()}.pdf`);
 }
 
 function exportIndividualPdf() {
   const { jsPDF } = window.jspdf;
-  const pdf = new jsPDF({ unit: "mm", format: "a4" });
+  const pdf = new jsPDF({ unit: "mm", format: "a4", compress: true });
   const pageW = 210;
   const pageH = 297;
   const margin = 10;
   const contentW = pageW - 2 * margin;
   const contentH = pageH - 2 * margin;
+  const q = exportQuality();
   const imgs = getCroppedImages();
   imgs.forEach((c, i) => {
     if (i > 0) pdf.addPage();
@@ -451,9 +517,10 @@ function exportIndividualPdf() {
     }
     const x = (pageW - dispW) / 2;
     const y = (pageH - dispH) / 2;
-    pdf.addImage(c.toDataURL("image/png"), "PNG", x, y, dispW, dispH);
+    const enc = encodeForExport(c, q);
+    pdf.addImage(enc.dataURL, enc.format, x, y, dispW, dispH, undefined, PDF_PNG_COMPRESSION);
   });
-  pdf.save(`${exportBaseName()}_개별.pdf`);
+  savePdf(pdf, `${exportBaseName()}_개별.pdf`);
 }
 
 // ──────────────────────────────────────────────
@@ -558,12 +625,25 @@ function renderCropStatus() {
   }
 }
 
+// 그리드용 썸네일: 원본 PNG 대신 가로 최대 1000px JPEG (생성·표시가 훨씬 빠름)
+const GRID_THUMB_W = 1000;
+function gridThumbURL(canvas) {
+  if (canvas.width <= GRID_THUMB_W) return canvas.toDataURL("image/jpeg", 0.9);
+  const c = el("canvas", {});
+  c.width = GRID_THUMB_W;
+  c.height = Math.round((canvas.height * GRID_THUMB_W) / canvas.width);
+  const ctx = c.getContext("2d");
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(canvas, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.9);
+}
+
 function renderGrid() {
   const grid = $("#frameGrid");
   grid.innerHTML = "";
   state.frames.forEach((f, i) => {
     const cropped = applyCrop(f.canvas, effectiveCrop(i));
-    const img = el("img", { src: cropped.toDataURL("image/png"), title: "클릭하여 크게 보기" });
+    const img = el("img", { src: gridThumbURL(cropped), title: "클릭하여 크게 보기" });
     img.addEventListener("click", () => openLightbox(i));
 
     const checkbox = el("input", { type: "checkbox" });
@@ -578,6 +658,12 @@ function renderGrid() {
       img,
       el("div", { class: "meta" }, [
         el("label", { class: "sel" }, [checkbox, `#${i + 1} (${f.timestamp.toFixed(1)}초)`]),
+        el("span", { class: "rescan-btns" }, [
+          el("button", { class: "link-btn", title: "이 프레임 앞 구간에서 빠진 화면 찾기", text: "◀ 앞 구간",
+                         onclick: () => openRescan(i, "before") }),
+          el("button", { class: "link-btn", title: "이 프레임 뒤 구간에서 빠진 화면 찾기", text: "뒤 구간 ▶",
+                         onclick: () => openRescan(i, "after") }),
+        ]),
       ]),
       buildIndividualCrop(i),
     ]);
@@ -644,6 +730,172 @@ function clampPct(v) {
 }
 
 // 개별 카드 미리보기만 갱신 (전체 재렌더 없이)
+// ──────────────────────────────────────────────
+// 누락된 구간 다시 추출 (특정 프레임 앞/뒤 구간을 촘촘히 다시 보기)
+// ──────────────────────────────────────────────
+const rescan = { candidates: [], running: false };
+
+function openRescan(i, dir) {
+  if (!state.source) {
+    alert("원본 영상이 없어 다시 추출할 수 없습니다. 영상을 다시 추출해주세요.");
+    return;
+  }
+  const sorted = state.frames;
+  const cur = sorted[i].timestamp;
+  let start;
+  let end;
+  if (dir === "before") {
+    start = i > 0 ? sorted[i - 1].timestamp : 0;
+    end = cur;
+  } else {
+    start = cur;
+    end = i < sorted.length - 1 ? sorted[i + 1].timestamp : state.duration;
+  }
+  $("#rsTitle").textContent = `#${i + 1} ${dir === "before" ? "앞" : "뒤"} 구간 다시 추출`;
+  $("#rsStart").value = start.toFixed(1);
+  $("#rsEnd").value = end.toFixed(1);
+  $("#rsStart").max = $("#rsEnd").max = state.duration.toFixed(1);
+  $("#rsList").innerHTML = "";
+  $("#rsStatus").textContent = "구간과 간격을 확인하고 '후보 찾기'를 눌러주세요.";
+  $("#rsAdd").disabled = true;
+  rescan.candidates = [];
+  $("#rescanDlg").classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+}
+
+function closeRescan() {
+  rescan.running = false;
+  $("#rescanDlg").classList.add("hidden");
+  document.body.style.overflow = "";
+}
+
+async function findCandidates() {
+  const start = Math.max(0, parseFloat($("#rsStart").value) || 0);
+  const end = Math.min(state.duration, parseFloat($("#rsEnd").value) || 0);
+  const step = parseFloat($("#rsInterval").value);
+  const onlyScore = $("#rsOnlyScore").checked;
+  const brightness = parseInt($("#brightness").value, 10) / 100;
+  const hashThresh = parseInt($("#hashThreshold").value, 10);
+  if (!(end > start)) {
+    $("#rsStatus").textContent = "끝 시간이 시작 시간보다 커야 합니다.";
+    return;
+  }
+  const btn = $("#rsFind");
+  btn.disabled = true;
+  rescan.running = true;
+  rescan.candidates = [];
+  $("#rsList").innerHTML = "";
+  $("#rsAdd").disabled = true;
+
+  let video;
+  try {
+    video = await loadVideo(state.source);
+  } catch (e) {
+    $("#rsStatus").textContent = "❌ " + e.message;
+    btn.disabled = false;
+    return;
+  }
+  const reader = makeFrameReader(video);
+  const MAX = 60;
+  // 이미 추출된 프레임들의 겹침 점수 기준 → 이보다 높으면 '겹침' 표시
+  const ghosts = state.frames.map((f) => f.ghost).filter((g) => g != null);
+  const gBase = ghosts.length ? median(ghosts) : null;
+  // 서로 다른 페이지끼리 비교하므로 중복 제거(8%)보다 넉넉한 기준 (frame_extract.py 와 동일)
+  const ghostLimit = gBase === null ? null : Math.max(gBase * 1.25, gBase + 0.06);
+  let prevThumb = null;
+  let prevHash = null;
+  const total = Math.floor((end - start) / step) + 1;
+  for (let k = 0; k < total && rescan.running; k++) {
+    const t = Math.min(end, start + k * step);
+    try {
+      await seek(video, t);
+    } catch (e) {
+      break;
+    }
+    $("#rsStatus").textContent = `확인 중... ${t.toFixed(1)}초 (${k + 1}/${total}) · 후보 ${rescan.candidates.length}개`;
+    const thumb = reader.thumb();
+    if (prevThumb && thumbDiff(thumb, prevThumb) < SAME_DIFF) continue;
+    prevThumb = thumb;
+    const gray = reader.capture();
+    if (onlyScore && !isScoreFrame(gray, reader.detW, reader.detH, brightness)) continue;
+    const h = phash(reader.big);
+    if (prevHash && hamming(h, prevHash) < 3) continue;
+    prevHash = h;
+    const similar = state.frames.some((f) => f.hash && hamming(h, f.hash) < hashThresh);
+    const ghost = ghostScore(gray);
+    const cand = { canvas: reader.copy(), timestamp: t, hash: h, ghost, similar, checked: false,
+                   overlap: ghostLimit !== null && ghost > ghostLimit };
+    rescan.candidates.push(cand);
+    renderCandidate(cand);
+    if (rescan.candidates.length >= MAX) break;
+    if (k % 5 === 0) await new Promise((r) => setTimeout(r, 0));
+  }
+  URL.revokeObjectURL(video.src);
+  btn.disabled = false;
+  if (!rescan.running) return;
+  rescan.running = false;
+  $("#rsStatus").textContent = rescan.candidates.length
+    ? `후보 ${rescan.candidates.length}개 · 추가할 화면을 선택해주세요.` +
+      (rescan.candidates.length >= MAX ? ` (최대 ${MAX}개까지만 표시)` : "")
+    : "이 구간에서 새 화면을 찾지 못했습니다. 간격을 줄이거나 '악보로 보이는 화면만'을 끄고 다시 시도해보세요.";
+}
+
+function renderCandidate(cand) {
+  const cb = el("input", { type: "checkbox" });
+  cb.addEventListener("change", () => {
+    cand.checked = cb.checked;
+    card.classList.toggle("deselected", !cb.checked);
+    $("#rsAdd").disabled = !rescan.candidates.some((c) => c.checked);
+  });
+  const img = el("img", { src: gridThumbURL(cand.canvas) });
+  img.addEventListener("click", () => cb.click());
+  const card = el("div", { class: "frame-card deselected" }, [
+    img,
+    el("div", { class: "meta" }, [
+      el("label", { class: "sel" }, [cb, `${cand.timestamp.toFixed(1)}초`]),
+      cand.overlap
+        ? el("span", { class: "badge", text: "겹침", title: "페이지 전환 중이라 앞뒤 페이지가 겹쳐 보이는 화면" })
+        : cand.similar
+          ? el("span", { class: "badge", text: "기존과 비슷", title: "이미 추출된 프레임과 비슷한 화면" })
+          : null,
+    ]),
+  ]);
+  $("#rsList").appendChild(card);
+}
+
+function addCandidates() {
+  const picked = rescan.candidates.filter((c) => c.checked);
+  if (!picked.length) return;
+  // 개별 크롭은 index 기준이므로 프레임 객체 기준으로 옮겼다가 다시 매긴다
+  const crops = new Map();
+  state.frames.forEach((f, i) => {
+    if (state.individualCrops[i]) crops.set(f, state.individualCrops[i]);
+  });
+  for (const c of picked) {
+    state.frames.push({ canvas: c.canvas, timestamp: c.timestamp, selected: true, hash: c.hash, ghost: c.ghost });
+  }
+  state.frames.sort((a, b) => a.timestamp - b.timestamp);
+  state.individualCrops = {};
+  state.frames.forEach((f, i) => {
+    if (crops.has(f)) state.individualCrops[i] = crops.get(f);
+  });
+  closeRescan();
+  renderGrid();
+  updateExportSummary();
+  $("#resultCount").textContent = `추출된 악보 프레임 (${state.frames.length}개)`;
+  const log = $("#statusLog");
+  log.textContent += `➕ 구간 다시 추출로 ${picked.length}개 프레임 추가\n`;
+}
+
+function setupRescan() {
+  $("#rsClose").addEventListener("click", closeRescan);
+  $("#rsFind").addEventListener("click", findCandidates);
+  $("#rsAdd").addEventListener("click", addCandidates);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("#rescanDlg").classList.contains("hidden")) closeRescan();
+  });
+}
+
 // ──────────────────────────────────────────────
 // 프레임 크게 보기 (라이트박스)
 // ──────────────────────────────────────────────
@@ -715,7 +967,7 @@ function renderGridCard(i) {
   const card = cards[i];
   if (!card) return;
   const cropped = applyCrop(state.frames[i].canvas, effectiveCrop(i));
-  card.querySelector("img").src = cropped.toDataURL("image/png");
+  card.querySelector("img").src = gridThumbURL(cropped);
 }
 
 function updateExportSummary() {
@@ -894,6 +1146,73 @@ async function runFromYoutube(url) {
   await runExtraction(blob, { append: true });
 }
 
+// ──────────────────────────────────────────────
+// 프레임 리더: 같은 화면이면 무거운 그리기·분석을 건너뛴다
+// (악보 영상은 같은 페이지가 몇 초씩 멈춰 있어 대부분이 여기에 해당)
+// ──────────────────────────────────────────────
+const THUMB_W = 64;
+const THUMB_H = 36;
+const SAME_DIFF = 0.5; // 썸네일 평균 차이가 이보다 작으면 같은 화면 (frame_extract.py 와 동일)
+
+function makeFrameReader(video) {
+  const vidW = video.videoWidth;
+  const vidH = video.videoHeight;
+  const storeScale = Math.min(1, MAX_STORE_W / vidW);
+  const storeW = Math.round(vidW * storeScale);
+  const storeH = Math.round(vidH * storeScale);
+  const detW = DETECT_W;
+  const detH = Math.max(1, Math.round(storeH * (DETECT_W / storeW)));
+
+  const big = el("canvas", {});
+  big.width = storeW;
+  big.height = storeH;
+  const bigCtx = big.getContext("2d");
+  const det = el("canvas", {});
+  det.width = detW;
+  det.height = detH;
+  const detCtx = det.getContext("2d", { willReadFrequently: true });
+  const th = el("canvas", {});
+  th.width = THUMB_W;
+  th.height = THUMB_H;
+  const thCtx = th.getContext("2d", { willReadFrequently: true });
+
+  return {
+    storeW,
+    storeH,
+    detW,
+    detH,
+    big,
+    // 현재 화면의 작은 썸네일 (RGB)
+    thumb() {
+      thCtx.drawImage(video, 0, 0, THUMB_W, THUMB_H);
+      return thCtx.getImageData(0, 0, THUMB_W, THUMB_H).data;
+    },
+    // 저장용 캔버스와 감지용 grayscale
+    capture() {
+      bigCtx.drawImage(video, 0, 0, storeW, storeH);
+      detCtx.drawImage(big, 0, 0, detW, detH);
+      return toGray(detCtx.getImageData(0, 0, detW, detH));
+    },
+    copy() {
+      const c = el("canvas", {});
+      c.width = storeW;
+      c.height = storeH;
+      c.getContext("2d").drawImage(big, 0, 0);
+      return c;
+    },
+  };
+}
+
+function thumbDiff(a, b) {
+  let sum = 0;
+  let n = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    sum += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+    n += 3;
+  }
+  return sum / n;
+}
+
 async function runExtraction(file, { append = false } = {}) {
   const interval = parseFloat($("#frameInterval").value);
   const brightness = parseInt($("#brightness").value, 10) / 100;
@@ -916,25 +1235,8 @@ async function runExtraction(file, { append = false } = {}) {
     return;
   }
 
-  // 저장 캔버스 스케일
-  const vidW = video.videoWidth;
-  const vidH = video.videoHeight;
-  const storeScale = Math.min(1, MAX_STORE_W / vidW);
-  const storeW = Math.round(vidW * storeScale);
-  const storeH = Math.round(vidH * storeScale);
-  const detScale = DETECT_W / storeW;
-  const detW = DETECT_W;
-  const detH = Math.max(1, Math.round(storeH * detScale));
-
-  const bigCanvas = el("canvas", {});
-  bigCanvas.width = storeW;
-  bigCanvas.height = storeH;
-  const bigCtx = bigCanvas.getContext("2d", { willReadFrequently: false });
-
-  const detCanvas = el("canvas", {});
-  detCanvas.width = detW;
-  detCanvas.height = detH;
-  const detCtx = detCanvas.getContext("2d", { willReadFrequently: true });
+  const reader = makeFrameReader(video);
+  const { detW, detH } = reader;
 
   const timestamps = [];
   for (let t = 0; t < duration; t += interval) timestamps.push(t);
@@ -944,6 +1246,9 @@ async function runExtraction(file, { append = false } = {}) {
   // 같은 페이지 묶음: { canvas, timestamp, hash, ghost, first, last, count }
   const entries = [];
   let scoreCount = 0;
+  let refThumb = null;     // 마지막으로 분석한 화면의 썸네일
+  let refIsScore = false;
+  let lastEntry = null;    // 마지막으로 분석한 악보 화면이 들어간 묶음
 
   for (let idx = 0; idx < timestamps.length; idx++) {
     try {
@@ -951,13 +1256,27 @@ async function runExtraction(file, { append = false } = {}) {
     } catch (e) {
       break;
     }
-    bigCtx.drawImage(video, 0, 0, storeW, storeH);
-    detCtx.drawImage(bigCanvas, 0, 0, detW, detH);
-    const gray = toGray(detCtx.getImageData(0, 0, detW, detH));
+    const thumb = reader.thumb();
+    if (refThumb && thumbDiff(thumb, refThumb) < SAME_DIFF) {
+      // 직전에 분석한 화면과 같음 → 분석 생략, 묶음 횟수만 갱신
+      if (refIsScore) {
+        scoreCount++;
+        if (lastEntry) {
+          lastEntry.count++;
+          lastEntry.last = timestamps[idx];
+        }
+      }
+      setProgress((idx + 1) / timestamps.length);
+      if (idx % 10 === 0) await new Promise((r) => setTimeout(r, 0));
+      continue;
+    }
+    refThumb = thumb;
+    const gray = reader.capture();
+    refIsScore = isScoreFrame(gray, detW, detH, brightness);
 
-    if (isScoreFrame(gray, detW, detH, brightness)) {
+    if (refIsScore) {
       scoreCount++;
-      const h = phash(bigCanvas);
+      const h = phash(reader.big);
       const g = ghostScore(gray);
       const ts = timestamps[idx];
       let best = null;
@@ -970,20 +1289,18 @@ async function runExtraction(file, { append = false } = {}) {
         }
       }
       if (!best) {
-        const copy = el("canvas", {});
-        copy.width = storeW;
-        copy.height = storeH;
-        copy.getContext("2d").drawImage(bigCanvas, 0, 0);
-        entries.push({ canvas: copy, timestamp: ts, hash: h, ghost: g, first: ts, last: ts, count: 1 });
+        best = { canvas: reader.copy(), timestamp: ts, hash: h, ghost: g, first: ts, last: ts, count: 1 };
+        entries.push(best);
       } else {
         best.count++;
         best.last = ts;
         // 같은 페이지라면 더 깨끗한(덜 겹친) 프레임으로 교체
         if (g < best.ghost - REPLACE_MARGIN) {
-          best.canvas.getContext("2d").drawImage(bigCanvas, 0, 0);
+          best.canvas.getContext("2d").drawImage(reader.big, 0, 0);
           Object.assign(best, { timestamp: ts, hash: h, ghost: g });
         }
       }
+      lastEntry = best;
     }
 
     setProgress((idx + 1) / timestamps.length);
@@ -996,6 +1313,8 @@ async function runExtraction(file, { append = false } = {}) {
     canvas: e.canvas,
     timestamp: e.timestamp,
     selected: true,
+    hash: e.hash,
+    ghost: e.ghost,
   }));
   const dropped = entries.length - keptFrames.length;
 
@@ -1011,6 +1330,8 @@ async function runExtraction(file, { append = false } = {}) {
   }
 
   addLog(`✅ 추출 완료! (고유 프레임 ${keptFrames.length}개)`);
+  state.source = file;
+  state.duration = duration;
   state.frames = keptFrames;
   state.appliedCrop = null;
   state.individualCrops = {};
@@ -1022,6 +1343,7 @@ async function runExtraction(file, { append = false } = {}) {
 // ──────────────────────────────────────────────
 function bindEvents() {
   setupLightbox();
+  setupRescan();
 
   // 입력 방식 전환 (YouTube 링크 / 파일 업로드)
   let inputMode = "url";

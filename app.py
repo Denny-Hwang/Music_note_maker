@@ -3,19 +3,25 @@
 악보 영상 업로드 → 악보 프레임 자동 추출 → 중복 제거 → 인터랙티브 크롭 → A4 PDF/PNG 내보내기
 """
 
-import io
 import os
+import shutil
 import tempfile
-import zipfile
 
 import cv2
+import imagehash
 import numpy as np
 import streamlit as st
-from fpdf import FPDF
 from PIL import Image, ImageDraw
 from streamlit_cropper import st_cropper
 
-from score_dedup import remove_duplicates
+from exporter import (
+    DEFAULT_QUALITY,
+    QUALITY_PRESETS,
+    create_auto_layout_pdf,
+    create_image_zip,
+    create_individual_pdf,
+)
+from frame_extract import extract_score_frames, find_candidates, ghost_limit, video_info
 from ytdl import (
     _is_bot_block,
     _is_drm,
@@ -42,7 +48,11 @@ def _init_state():
         "individual_crops": {},
         "applied_crop": None,       # 전체 적용된 크롭 값
         "show_preview": False,
-        "export_name": "",          # 내보내기 파일 이름 (곡 이름)       # 최종 미리보기 표시 여부
+        "export_name": "",          # 내보내기 파일 이름 (곡 이름)
+        "video_path": "",           # 추출에 쓴 영상 (구간 다시 추출용)
+        "video_dir": "",
+        "video_duration": 0.0,
+        "rescan_candidates": [],    # 구간 다시 추출 후보 [{"img", "ts"}]
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -56,64 +66,6 @@ _init_state()
 # 유틸리티 함수
 # ──────────────────────────────────────────────
 # YouTube 다운로드 관련 함수는 ytdl.py(공용 모듈)로 분리
-
-
-def extract_frames(video_path: str, interval: float) -> list[tuple[np.ndarray, float]]:
-    """interval(초) 간격으로 프레임 추출. (frame, timestamp) 리스트 반환."""
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError("영상 파일을 열 수 없습니다.")
-
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    frame_interval = max(1, int(fps * interval))
-
-    frames = []
-    idx = 0
-    while idx < total_frames:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-        ret, frame = cap.read()
-        if not ret:
-            break
-        timestamp = idx / fps
-        frames.append((frame, timestamp))
-        idx += frame_interval
-
-    cap.release()
-    return frames
-
-
-def is_score_frame(frame: np.ndarray, brightness_threshold: float) -> bool:
-    """밝기 + 수평선 감지로 악보 프레임 여부 판단."""
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-    # 밝기 분석
-    bright_ratio = np.mean(gray > 200)
-    if bright_ratio < brightness_threshold:
-        return False
-
-    # 수평선 감지
-    binary = cv2.adaptiveThreshold(
-        gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 15, 10
-    )
-    h, w = binary.shape
-    horizontal_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (w // 5, 1))
-    horizontal = cv2.morphologyEx(binary, cv2.MORPH_OPEN, horizontal_kernel)
-
-    # 수평선이 있는 행 카운트
-    row_sums = np.sum(horizontal, axis=1)
-    line_rows = np.where(row_sums > w * 0.3 * 255)[0]
-
-    if len(line_rows) == 0:
-        return False
-
-    # distinct 수평선 그룹 카운트 (10px 이상 간격)
-    groups = 1
-    for i in range(1, len(line_rows)):
-        if line_rows[i] - line_rows[i - 1] > 10:
-            groups += 1
-
-    return groups >= 3
 
 
 def apply_crop(img: Image.Image, top: float, bottom: float, left: float, right: float) -> Image.Image:
@@ -159,97 +111,6 @@ def create_crop_preview(img: Image.Image, top: float, bottom: float, left: float
     return preview.convert("RGB")
 
 
-def create_png_zip(images: list[Image.Image], base_name: str = "score") -> bytes:
-    """PNG ZIP 생성."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for i, img in enumerate(images):
-            img_buf = io.BytesIO()
-            img.save(img_buf, format="PNG")
-            zf.writestr(f"{base_name}_{i + 1:03d}.png", img_buf.getvalue())
-    return buf.getvalue()
-
-
-def create_auto_layout_pdf(
-    images: list[Image.Image], margin_mm: float, spacing_mm: float
-) -> bytes:
-    """A4 PDF - 이미지를 위에서부터 순서대로 배치."""
-    pdf = FPDF(unit="mm", format="A4")
-    page_w, page_h = 210, 297
-    content_w = page_w - 2 * margin_mm
-
-    pdf.set_auto_page_break(auto=False)
-    pdf.add_page()
-
-    cursor_y = margin_mm
-
-    for img in images:
-        # 이미지를 임시 파일로 저장
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-            img.save(tmp, format="PNG")
-            tmp_path = tmp.name
-
-        try:
-            img_w, img_h = img.size
-            # A4 콘텐츠 너비에 맞추어 비율 조정
-            scale = content_w / (img_w * 0.264583)  # px → mm (approx)
-            display_w = content_w
-            display_h = img_h * 0.264583 * scale
-
-            # 페이지 넘침 시 새 페이지
-            if cursor_y + display_h > page_h - margin_mm:
-                pdf.add_page()
-                cursor_y = margin_mm
-
-            # 수평 중앙 정렬
-            x = margin_mm + (content_w - display_w) / 2
-            pdf.image(tmp_path, x=x, y=cursor_y, w=display_w)
-            cursor_y += display_h + spacing_mm
-        finally:
-            os.unlink(tmp_path)
-
-    buf = io.BytesIO()
-    pdf.output(buf)
-    return buf.getvalue()
-
-
-def create_individual_pdf(images: list[Image.Image]) -> bytes:
-    """개별 PDF - 1이미지 = 1 A4 페이지, 중앙 배치."""
-    pdf = FPDF(unit="mm", format="A4")
-    page_w, page_h = 210, 297
-    margin = 10
-
-    for img in images:
-        pdf.add_page()
-
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-            img.save(tmp, format="PNG")
-            tmp_path = tmp.name
-
-        try:
-            img_w, img_h = img.size
-            content_w = page_w - 2 * margin
-            content_h = page_h - 2 * margin
-
-            # 비율 유지하며 페이지에 맞춤
-            scale_w = content_w / (img_w * 0.264583)
-            scale_h = content_h / (img_h * 0.264583)
-            scale = min(scale_w, scale_h)
-
-            display_w = img_w * 0.264583 * scale
-            display_h = img_h * 0.264583 * scale
-
-            x = (page_w - display_w) / 2
-            y = (page_h - display_h) / 2
-            pdf.image(tmp_path, x=x, y=y, w=display_w)
-        finally:
-            os.unlink(tmp_path)
-
-    buf = io.BytesIO()
-    pdf.output(buf)
-    return buf.getvalue()
-
-
 def get_cropped_images(frames, selected, applied_crop, individual_crops):
     """선택된 프레임에 크롭을 적용한 이미지 리스트 반환."""
     images = []
@@ -264,6 +125,50 @@ def get_cropped_images(frames, selected, applied_crop, individual_crops):
         else:
             images.append(img)
     return images
+
+
+# ──────────────────────────────────────────────
+# 프레임 목록 변경 도우미
+# ──────────────────────────────────────────────
+_FRAME_WIDGET_PREFIXES = ("sel_", "use_ind_", "ind_top_", "ind_bot_", "ind_left_", "ind_right_")
+
+
+def _reset_frame_widgets():
+    """프레임 index 기반 위젯 상태를 지운다 (프레임 목록이 바뀐 뒤 어긋나지 않도록).
+
+    위젯들은 selected / individual_crops 에서 값을 다시 읽어 그려진다.
+    """
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith(_FRAME_WIDGET_PREFIXES) and k[k.rfind("_") + 1:].isdigit():
+            del st.session_state[k]
+
+
+def _add_rescan_candidates():
+    """구간 다시 추출에서 고른 후보를 시간 순서에 맞춰 끼워 넣는다."""
+    picked = [
+        c for k, c in enumerate(st.session_state.rescan_candidates)
+        if st.session_state.get(f"rescan_pick_{k}")
+    ]
+    if not picked:
+        return
+    ss = st.session_state
+    rows = [
+        {"img": img, "ts": ts, "sel": sel, "crop": ss.individual_crops.get(i)}
+        for i, (img, ts, sel) in enumerate(zip(ss.extracted_frames, ss.timestamps, ss.selected))
+    ]
+    rows += [{"img": c["img"], "ts": c["ts"], "sel": True, "crop": None} for c in picked]
+    rows.sort(key=lambda r: r["ts"])
+    ss.extracted_frames = [r["img"] for r in rows]
+    ss.timestamps = [r["ts"] for r in rows]
+    ss.selected = [r["sel"] for r in rows]
+    ss.individual_crops = {i: r["crop"] for i, r in enumerate(rows) if r["crop"]}
+    for k in range(len(ss.rescan_candidates)):
+        ss.pop(f"rescan_pick_{k}", None)
+    ss.rescan_candidates = []
+    ss.rescan_added = len(picked)
+    for _k in ("_png_data", "_auto_pdf_data", "_ind_pdf_data"):
+        ss.pop(_k, None)
+    _reset_frame_widgets()
 
 
 # ──────────────────────────────────────────────
@@ -361,6 +266,7 @@ if extract_btn:
             st.error("사이드바에서 영상 파일을 업로드해주세요.")
     else:
         tmp_dir = tempfile.mkdtemp()
+        keep_video = False
         try:
             with st.status("악보 추출 중...", expanded=True) as status:
                 # 1) 입력 소스에서 영상 파일 준비
@@ -424,37 +330,31 @@ if extract_btn:
                     with open(video_path, "wb") as vf:
                         vf.write(uploaded_video.getvalue())
 
-                # 2) 프레임 추출
-                st.write("프레임을 추출하고 있습니다...")
+                # 2) 프레임 추출 + 악보 감지 + 중복 제거 (읽으면서 바로 처리)
+                st.write("악보 프레임을 찾고 있습니다...")
+                progress_bar = st.progress(0)
                 try:
-                    raw_frames = extract_frames(video_path, frame_interval)
-                    st.write(f"총 {len(raw_frames)}개 프레임 추출됨")
+                    unique_frames, stats = extract_score_frames(
+                        video_path, frame_interval, brightness_thresh / 100, hash_threshold,
+                        progress_cb=lambda r: progress_bar.progress(min(max(r, 0.0), 1.0)),
+                    )
                 except Exception as e:
                     st.error(f"프레임 추출 실패: {e}")
                     status.update(label="프레임 추출 실패", state="error")
                     st.stop()
 
-                # 3) 악보 프레임 감지
-                st.write("악보 프레임을 감지하고 있습니다...")
-                progress_bar = st.progress(0)
-                score_frames = []
-                for i, (frame, ts) in enumerate(raw_frames):
-                    if is_score_frame(frame, brightness_thresh / 100):
-                        score_frames.append((frame, ts))
-                    progress_bar.progress((i + 1) / len(raw_frames))
+                st.write(f"총 {stats['sampled']}개 지점 확인 · 악보 프레임 {stats['score']}개 감지됨")
 
-                st.write(f"악보 프레임 {len(score_frames)}개 감지됨")
-
-                if not score_frames:
+                if not unique_frames:
                     st.warning("악보 프레임을 찾을 수 없습니다. 밝기 임계값을 조절해보세요.")
                     status.update(label="악보 미감지", state="error")
                     st.stop()
 
-                # 4) 중복 제거
-                st.write("중복 프레임을 제거하고 있습니다...")
-                unique_frames = remove_duplicates(score_frames, hash_threshold, frame_interval)
-                st.write(f"고유 프레임 {len(unique_frames)}개 (중복 {len(score_frames) - len(unique_frames)}개 제거)")
-
+                dropped = stats["transition_dropped"]
+                st.write(
+                    f"고유 프레임 {len(unique_frames)}개 (중복 {stats['score'] - stats['unique']}개 제거"
+                    + (f", 페이지 전환 중 겹친 프레임 {dropped}개 제외)" if dropped else ")")
+                )
                 status.update(label=f"추출 완료! (고유 프레임 {len(unique_frames)}개)", state="complete")
 
             # session_state에 저장
@@ -475,10 +375,21 @@ if extract_btn:
             st.session_state.export_name = guess_song_title(source_name)
             for _k in ("_png_data", "_auto_pdf_data", "_ind_pdf_data"):
                 st.session_state.pop(_k, None)
+            _reset_frame_widgets()
+
+            # 구간 다시 추출을 위해 영상은 남겨 두고, 이전 영상은 지운다
+            if st.session_state.video_dir and st.session_state.video_dir != tmp_dir:
+                shutil.rmtree(st.session_state.video_dir, ignore_errors=True)
+            st.session_state.video_dir = tmp_dir
+            st.session_state.video_path = video_path
+            fps, total = video_info(video_path)
+            st.session_state.video_duration = total / fps if fps else 0.0
+            st.session_state.rescan_candidates = []
+            keep_video = True
 
         finally:
-            import shutil
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if not keep_video:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
 # ── 결과 표시 ──
 if st.session_state.extracted_frames:
@@ -633,10 +544,11 @@ if st.session_state.extracted_frames:
                         value=i in st.session_state.individual_crops,
                     )
                     if use_individual:
-                        ind_top = st.number_input("위 (%)", 0.0, 49.0, 0.0, step=0.1, format="%.1f", key=f"ind_top_{i}")
-                        ind_bottom = st.number_input("아래 (%)", 0.0, 49.0, 0.0, step=0.1, format="%.1f", key=f"ind_bot_{i}")
-                        ind_left = st.number_input("왼쪽 (%)", 0.0, 49.0, 0.0, step=0.1, format="%.1f", key=f"ind_left_{i}")
-                        ind_right = st.number_input("오른쪽 (%)", 0.0, 49.0, 0.0, step=0.1, format="%.1f", key=f"ind_right_{i}")
+                        cur = st.session_state.individual_crops.get(i) or {}
+                        ind_top = st.number_input("위 (%)", 0.0, 49.0, float(cur.get("top", 0.0)), step=0.1, format="%.1f", key=f"ind_top_{i}")
+                        ind_bottom = st.number_input("아래 (%)", 0.0, 49.0, float(cur.get("bottom", 0.0)), step=0.1, format="%.1f", key=f"ind_bot_{i}")
+                        ind_left = st.number_input("왼쪽 (%)", 0.0, 49.0, float(cur.get("left", 0.0)), step=0.1, format="%.1f", key=f"ind_left_{i}")
+                        ind_right = st.number_input("오른쪽 (%)", 0.0, 49.0, float(cur.get("right", 0.0)), step=0.1, format="%.1f", key=f"ind_right_{i}")
                         st.session_state.individual_crops[i] = {
                             "top": ind_top,
                             "bottom": ind_bottom,
@@ -645,6 +557,78 @@ if st.session_state.extracted_frames:
                         }
                     else:
                         st.session_state.individual_crops.pop(i, None)
+
+    # ── 누락된 구간 다시 추출 ──
+    if st.session_state.pop("rescan_added", 0):
+        st.success("선택한 프레임을 추가했습니다.")
+    video_ok = bool(st.session_state.video_path) and os.path.exists(st.session_state.video_path)
+    # expander 는 재실행 때 접혀 버려 조작 중에 내용이 사라지므로, 상태가 유지되는 토글을 쓴다
+    st.markdown("---")
+    rescan_open = st.toggle("🔎 누락된 구간 다시 추출", key="rescan_open",
+                            help="빠진 페이지가 있을 때 특정 프레임 앞/뒤 구간을 다시 확인합니다.")
+    if rescan_open:
+        if not video_ok:
+            st.info("원본 영상이 없어 다시 추출할 수 없습니다. 영상을 다시 추출해주세요.")
+        else:
+            st.caption("빠진 페이지가 있으면, 그 근처 프레임을 기준으로 앞이나 뒤 구간을 촘촘히 다시 확인해 원하는 화면을 추가할 수 있습니다.")
+            rc1, rc2, rc3 = st.columns(3)
+            base = rc1.selectbox(
+                "기준 프레임", list(range(len(frames))),
+                format_func=lambda k: f"#{k + 1} ({timestamps[k]:.1f}초)", key="rescan_base",
+            )
+            direction = rc2.radio("방향", ["앞 구간", "뒤 구간"], horizontal=True, key="rescan_dir")
+            step = rc3.select_slider("확인 간격 (초)", options=[0.25, 0.5, 1.0], value=0.5, key="rescan_step")
+            if direction == "앞 구간":
+                r_start = timestamps[base - 1] if base > 0 else 0.0
+                r_end = timestamps[base]
+            else:
+                r_start = timestamps[base]
+                r_end = timestamps[base + 1] if base + 1 < len(frames) else st.session_state.video_duration
+            only_score = st.checkbox("악보로 보이는 화면만", value=True, key="rescan_only_score")
+            st.caption(f"{r_start:.1f}초 ~ {r_end:.1f}초 구간을 {step}초 간격으로 확인합니다.")
+            if st.button("🔎 후보 찾기", key="rescan_find"):
+                with st.spinner("구간을 확인하고 있습니다..."):
+                    found = find_candidates(
+                        st.session_state.video_path, r_start, r_end, step,
+                        brightness_thresh / 100 if only_score else None,
+                    )
+                for k in range(len(st.session_state.rescan_candidates)):
+                    st.session_state.pop(f"rescan_pick_{k}", None)
+                limit = ghost_limit([cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2BGR) for im in frames])
+                existing = [imagehash.phash(im) for im in frames]
+                cand_list = []
+                for f, ts, g in found:
+                    img = Image.fromarray(cv2.cvtColor(f, cv2.COLOR_BGR2RGB))
+                    h = imagehash.phash(img)
+                    cand_list.append({
+                        "img": img, "ts": ts,
+                        "ghost": limit is not None and g > limit,
+                        # 이미 있는 프레임과 사실상 같은 화면 (구간 경계의 기준 프레임 등)
+                        "similar": any(h - e < hash_threshold for e in existing),
+                    })
+                st.session_state.rescan_candidates = cand_list
+                if not found:
+                    st.warning("이 구간에서 새 화면을 찾지 못했습니다. 간격을 줄이거나 '악보로 보이는 화면만'을 끄고 다시 시도해보세요.")
+
+            cands = st.session_state.rescan_candidates
+            if cands:
+                st.write(f"후보 {len(cands)}개 · 추가할 화면을 선택해주세요. (⚠️ 겹침 = 페이지 전환 중인 화면, 기존과 비슷 = 이미 있는 프레임과 같은 화면)")
+                for row in range(0, len(cands), 4):
+                    ccols = st.columns(4)
+                    for j in range(4):
+                        k = row + j
+                        if k >= len(cands):
+                            break
+                        with ccols[j]:
+                            st.image(cands[k]["img"], width="stretch")
+                            label = f"{cands[k]['ts']:.1f}초"
+                            if cands[k].get("ghost"):
+                                label += " · ⚠️ 겹침"
+                            elif cands[k].get("similar"):
+                                label += " · 기존과 비슷"
+                            st.checkbox(label, key=f"rescan_pick_{k}",
+                                        help="페이지 전환 중이라 앞뒤 페이지가 겹쳐 보이는 화면" if cands[k].get("ghost") else None)
+                st.button("➕ 선택한 프레임 추가", on_click=_add_rescan_candidates, type="primary", key="rescan_add")
 
     # ── 내보내기 ──
     st.markdown("---")
@@ -663,6 +647,23 @@ if st.session_state.extracted_frames:
             help="영상 이름에서 곡 이름을 자동으로 추정했습니다. 원하는 이름으로 바꿀 수 있습니다.",
         )
         base_name = safe_filename(export_name)
+
+        def _clear_exports():
+            for _k in ("_png_data", "_auto_pdf_data", "_ind_pdf_data"):
+                st.session_state.pop(_k, None)
+
+        quality = st.selectbox(
+            "화질 / 용량",
+            list(QUALITY_PRESETS),
+            index=list(QUALITY_PRESETS).index(DEFAULT_QUALITY),
+            format_func=lambda k: QUALITY_PRESETS[k][0],
+            key="export_quality",
+            on_change=_clear_exports,
+            help="악보는 흑백 JPEG로도 충분히 선명합니다. 컬러가 필요하면 고화질을 고르세요.",
+        )
+
+        def _size(b: bytes) -> str:
+            return f"{len(b) / 1e6:.1f} MB" if len(b) >= 1e6 else f"{max(1, len(b) // 1000)} KB"
 
         # 최종 미리보기 (버튼으로 토글)
         if st.button("👀 최종 미리보기 보기/숨기기", width="stretch"):
@@ -683,17 +684,17 @@ if st.session_state.extracted_frames:
         export_cols = st.columns(3)
 
         with export_cols[0]:
-            st.markdown("**PNG ZIP**")
-            if st.button("📦 PNG ZIP 생성", width="stretch", key="gen_png"):
-                with st.spinner("PNG ZIP 생성 중..."):
+            st.markdown("**이미지 ZIP**")
+            if st.button("📦 이미지 ZIP 생성", width="stretch", key="gen_png"):
+                with st.spinner("이미지 ZIP 생성 중..."):
                     imgs = get_cropped_images(
                         frames, st.session_state.selected,
                         st.session_state.applied_crop, st.session_state.individual_crops,
                     )
-                    st.session_state["_png_data"] = create_png_zip(imgs, base_name)
+                    st.session_state["_png_data"] = create_image_zip(imgs, base_name, quality)
             if st.session_state.get("_png_data"):
                 st.download_button(
-                    "⬇️ PNG ZIP 다운로드",
+                    f"⬇️ 이미지 ZIP 다운로드 ({_size(st.session_state['_png_data'])})",
                     data=st.session_state["_png_data"],
                     file_name=f"{base_name}.zip",
                     mime="application/zip",
@@ -710,10 +711,10 @@ if st.session_state.extracted_frames:
                         frames, st.session_state.selected,
                         st.session_state.applied_crop, st.session_state.individual_crops,
                     )
-                    st.session_state["_auto_pdf_data"] = create_auto_layout_pdf(imgs, margin_mm, spacing_mm)
+                    st.session_state["_auto_pdf_data"] = create_auto_layout_pdf(imgs, margin_mm, spacing_mm, quality)
             if st.session_state.get("_auto_pdf_data"):
                 st.download_button(
-                    "⬇️ 자동 배치 PDF 다운로드",
+                    f"⬇️ 자동 배치 PDF 다운로드 ({_size(st.session_state['_auto_pdf_data'])})",
                     data=st.session_state["_auto_pdf_data"],
                     file_name=f"{base_name}.pdf",
                     mime="application/pdf",
@@ -728,10 +729,10 @@ if st.session_state.extracted_frames:
                         frames, st.session_state.selected,
                         st.session_state.applied_crop, st.session_state.individual_crops,
                     )
-                    st.session_state["_ind_pdf_data"] = create_individual_pdf(imgs)
+                    st.session_state["_ind_pdf_data"] = create_individual_pdf(imgs, quality)
             if st.session_state.get("_ind_pdf_data"):
                 st.download_button(
-                    "⬇️ 개별 PDF 다운로드",
+                    f"⬇️ 개별 PDF 다운로드 ({_size(st.session_state['_ind_pdf_data'])})",
                     data=st.session_state["_ind_pdf_data"],
                     file_name=f"{base_name}_개별.pdf",
                     mime="application/pdf",
