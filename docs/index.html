@@ -101,12 +101,20 @@
           <label for="brightness">밝기 임계값</label>
           <input type="range" id="brightness" min="20" max="80" step="5" value="40" />
           <div class="range-row"><span>20%</span><span id="brightnessVal"></span><span>80%</span></div>
+          <div class="hint">
+            화면의 흰 부분이 이 비율 이상이면 악보로 인식<br />
+            ↑ 엄격 (악보가 빠질 수 있음) · ↓ 느슨 (악보 아닌 화면도 섞임)
+          </div>
         </div>
 
         <div class="field">
           <label for="hashThreshold">중복 제거 임계값 (해밍 거리)</label>
           <input type="range" id="hashThreshold" min="1" max="25" step="1" value="10" />
           <div class="range-row"><span>1</span><span id="hashThresholdVal"></span><span>25</span></div>
+          <div class="hint">
+            이보다 덜 다르면 같은 페이지로 보고 합침<br />
+            ↑ 많이 합침 (비슷한 다른 페이지가 빠질 수 있음) · ↓ 덜 합침 (같은 페이지가 여러 장 남음)
+          </div>
         </div>
 
         <button class="btn primary" id="extractBtn">🎼 악보 추출 시작</button>
@@ -175,6 +183,11 @@
               <button class="btn ghost" id="selectAll">전체 선택</button>
               <button class="btn ghost" id="deselectAll">전체 해제</button>
             </div>
+            <div class="zoom-row">
+              <label for="thumbZoom">🔍 보기 크기</label>
+              <input type="range" id="thumbZoom" min="1" max="4" step="1" value="2" />
+              <span class="hint">이미지를 클릭하면 크게 볼 수 있습니다</span>
+            </div>
             <div class="frame-grid" id="frameGrid"></div>
           </div>
 
@@ -232,6 +245,19 @@
           여러분의 PC(브라우저와 로컬 도우미) 안에서만 이루어집니다.
         </p>
       </main>
+    </div>
+
+    <!-- 프레임 크게 보기 -->
+    <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+      <div class="lb-bar">
+        <span id="lbCaption"></span>
+        <label class="sel"><input type="checkbox" id="lbSelect" /> 선택</label>
+        <button class="btn small ghost" id="lbActual">원본 크기</button>
+        <button class="btn small ghost" id="lbPrev" aria-label="이전">◀</button>
+        <button class="btn small ghost" id="lbNext" aria-label="다음">▶</button>
+        <button class="btn small ghost" id="lbClose" aria-label="닫기">✕</button>
+      </div>
+      <div class="lb-body" id="lbBody"><img id="lbImg" alt="" /></div>
     </div>
 
     <script src="app.js"></script>

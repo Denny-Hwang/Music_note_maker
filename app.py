@@ -9,13 +9,13 @@ import tempfile
 import zipfile
 
 import cv2
-import imagehash
 import numpy as np
 import streamlit as st
 from fpdf import FPDF
 from PIL import Image, ImageDraw
 from streamlit_cropper import st_cropper
 
+from score_dedup import remove_duplicates
 from ytdl import (
     _is_bot_block,
     _is_drm,
@@ -114,25 +114,6 @@ def is_score_frame(frame: np.ndarray, brightness_threshold: float) -> bool:
             groups += 1
 
     return groups >= 3
-
-
-def remove_duplicates(
-    frames: list[tuple[np.ndarray, float]], threshold: int
-) -> list[tuple[np.ndarray, float]]:
-    """perceptual hash로 중복 프레임 제거."""
-    unique = []
-    hashes = []
-
-    for frame, ts in frames:
-        pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        h = imagehash.phash(pil_img)
-
-        is_unique = all(abs(h - existing) >= threshold for existing in hashes)
-        if is_unique:
-            unique.append((frame, ts))
-            hashes.append(h)
-
-    return unique
 
 
 def apply_crop(img: Image.Image, top: float, bottom: float, left: float, right: float) -> Image.Image:
@@ -352,9 +333,11 @@ frame_interval = st.sidebar.slider(
 brightness_thresh = st.sidebar.slider(
     "밝기 임계값 (%)", min_value=20, max_value=80, value=40, step=5
 )
+st.sidebar.caption("화면의 흰 부분이 이 비율 이상이면 악보로 인식 · ↑ 엄격(악보가 빠질 수 있음) · ↓ 느슨(악보 아닌 화면도 섞임)")
 hash_threshold = st.sidebar.slider(
     "중복 제거 임계값 (해밍 거리)", min_value=1, max_value=25, value=10, step=1
 )
+st.sidebar.caption("이보다 덜 다르면 같은 페이지로 보고 합침 · ↑ 많이 합침(비슷한 다른 페이지가 빠질 수 있음) · ↓ 덜 합침(같은 페이지가 여러 장 남음)")
 
 extract_btn = st.sidebar.button("🎼 악보 추출 시작", width="stretch")
 
@@ -469,7 +452,7 @@ if extract_btn:
 
                 # 4) 중복 제거
                 st.write("중복 프레임을 제거하고 있습니다...")
-                unique_frames = remove_duplicates(score_frames, hash_threshold)
+                unique_frames = remove_duplicates(score_frames, hash_threshold, frame_interval)
                 st.write(f"고유 프레임 {len(unique_frames)}개 (중복 {len(score_frames) - len(unique_frames)}개 제거)")
 
                 status.update(label=f"추출 완료! (고유 프레임 {len(unique_frames)}개)", state="complete")
@@ -613,8 +596,14 @@ if st.session_state.extracted_frames:
             st.session_state.selected = [False] * len(frames)
             st.rerun()
 
-    # ── 3열 그리드 표시 (적용된 크롭 기준) ──
-    cols_per_row = 3
+    # ── 그리드 표시 (적용된 크롭 기준) ──
+    cols_per_row = st.select_slider(
+        "🔍 보기 크기",
+        options=[4, 3, 2, 1],
+        value=3,
+        format_func=lambda n: {4: "작게", 3: "보통", 2: "크게", 1: "아주 크게"}[n],
+        help="한 줄에 보이는 프레임 수를 조절합니다. 이미지에 마우스를 올리면 나오는 확대 버튼으로 전체 화면으로 볼 수도 있습니다.",
+    )
     for row_start in range(0, len(frames), cols_per_row):
         cols = st.columns(cols_per_row)
         for col_idx in range(cols_per_row):
