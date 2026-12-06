@@ -79,6 +79,7 @@ class Job:
         self.error = ""
         self.error_kind = ""
         self.path = ""
+        self.title = ""
         self.tmp_dir = tempfile.mkdtemp(prefix="score_yt_")
         self.finished_at = 0.0
 
@@ -87,6 +88,7 @@ class Job:
         if self.status == "done":
             d["size"] = os.path.getsize(self.path)
             d["filename"] = os.path.basename(self.path)
+            d["title"] = self.title
         elif self.status == "error":
             d["error"] = self.error
             d["error_kind"] = self.error_kind
@@ -125,6 +127,7 @@ class JobStore:
                 cookiesfrombrowser=self.cookies_from_browser,
                 proxy=self.proxy,
                 browser_compatible=True,
+                info_cb=lambda info: setattr(job, "title", info.get("title") or ""),
             )
             job.progress = 1.0
             job.status = "done"

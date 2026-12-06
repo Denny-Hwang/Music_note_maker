@@ -21,6 +21,7 @@ const state = {
   individualCrops: {}, // { index: {top,bottom,left,right} }
   pendingCrop: { top: 0, bottom: 0, left: 0, right: 0 },
   refImage: null,      // 크롭 기준 이미지 (첫 프레임 canvas)
+  sourceName: "",      // 영상 파일 이름 또는 YouTube 제목 (곡 이름 추정용)
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -53,6 +54,56 @@ function downloadBlob(blob, filename) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ──────────────────────────────────────────────
+// 곡 이름 추출 / 파일 이름 정리 (ytdl.py 의 guess_song_title 과 같은 규칙)
+// ──────────────────────────────────────────────
+const TAG_WORDS =
+  "악보|합창악보|합창곡|합창|혼성합창|여성합창|남성합창|(?:혼성|여성|남성)?\\d부|동요|성가|찬양|" +
+  "파트(?:연습|별)?|연습용?|가사|자막|반주|mr|ar|" +
+  "satb|ssa|ssaa|ttbb|sa|tb|score|sheet\\s*music|sheet|lyrics?|practice|" +
+  "official|audio|video|m/?v|full|ver\\.?|version|hd|4k|\\d{3,4}p";
+const VIDEO_EXT_RE = /\.(mp4|webm|mkv|mov|avi|m4v|flv|wmv|3gp)$/i;
+const DOWNLOADER_RE =
+  /^\s*(?:ytdown|y2mate|ssyoutube|savefrom|ytmp3|ytmp4|yt1s|snapsave|loader|cobalt|9convert|x2download|ssstik)[\w.]*\s*[-_|]\s*/i;
+const YT_ID_TAIL_RE = /\s*[\[(][\w-]{11}[\])]\s*$/;
+const RES_RE = /[\s_\-]*[\[(]?\b(?:\d{3,4}p(?:60|50|30)?|4k|8k|hd|fhd|uhd)\b[\])]?/gi;
+const DUP_SUFFIX_RE = /\s*\(\d{1,2}\)\s*$/;
+const TAG_RE = new RegExp(
+  `[\\[(【「『{][^\\])】」』}]*?(?:${TAG_WORDS})[^\\])】」』}]*[\\])】」』}]`,
+  "gi"
+);
+const EDGE_WORD_RE = new RegExp(
+  `^(?:${TAG_WORDS})(?:[\\s\\-_|·~:]+|$)|(?:^|[\\s\\-_|·~:]+)(?:${TAG_WORDS})$`,
+  "i"
+);
+const SEP_EDGE_RE = /^[\s\-_|·~:.,]+|[\s\-_|·~:.,]+$/g;
+
+function guessSongTitle(name) {
+  if (!name) return "";
+  let base = name.trim().split(/[\\/]/).pop().replace(VIDEO_EXT_RE, "");
+  const original = base.replace(/_/g, " ").trim();
+  let t = base.replace(DOWNLOADER_RE, "").replace(/_/g, " ");
+  t = t.replace(YT_ID_TAIL_RE, "").replace(DUP_SUFFIX_RE, "");
+  t = t.replace(TAG_RE, " ").replace(RES_RE, " ").replace(/\s+/g, " ");
+  for (let i = 0; i < 5; i++) {
+    const before = t;
+    t = t.replace(SEP_EDGE_RE, "").replace(EDGE_WORD_RE, "");
+    if (t === before) break;
+  }
+  t = t.replace(/\s+/g, " ").trim();
+  return t || original.replace(SEP_EDGE_RE, "");
+}
+
+function safeFilename(name, fallback = "악보") {
+  let t = (name || "").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_");
+  t = t.replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "").trim();
+  return t.slice(0, 100).trim() || fallback;
+}
+
+function exportBaseName() {
+  return safeFilename($("#exportName").value);
 }
 
 function dataURLToBase64(dataURL) {
@@ -234,6 +285,75 @@ function phash(canvas) {
   return low.map((v) => (v > med ? 1 : 0));
 }
 
+// ──────────────────────────────────────────────
+// 전환(크로스페이드) 프레임 배제 - score_dedup.py 와 같은 규칙
+// 겹침 점수: 잉크(배경보다 어두운 픽셀) 중 진한 검정이 아닌 회색 픽셀 비율.
+// 반투명하게 겹친 이전/다음 페이지가 회색으로 남아 점수가 올라간다.
+// ──────────────────────────────────────────────
+const REPLACE_MARGIN = 0.01; // 이만큼 이상 더 깨끗해야 대표 프레임 교체
+const GHOST_RATIO = 1.08;    // 기준(중앙값)보다 8% 이상 높으면 겹친 프레임
+const GHOST_MIN_DIFF = 0.02;
+const TRANSIENT_SEC = 1.5;   // 이 시간 이하로만 보인 프레임만 전환 프레임 후보
+
+function median(arr) {
+  const a = [...arr].sort((x, y) => x - y);
+  const m = a.length >> 1;
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+
+function ghostScore(gray) {
+  // 배경 밝기 = 중앙값 (히스토그램으로 계산)
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
+  let acc = 0;
+  let bg = 255;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (acc * 2 >= gray.length) {
+      bg = v;
+      break;
+    }
+  }
+  let ink = 0;
+  let dark = 0;
+  const inkT = bg - 30;
+  const darkT = bg * 0.5;
+  for (let i = 0; i < gray.length; i++) {
+    if (gray[i] < inkT) {
+      ink++;
+      if (gray[i] < darkT) dark++;
+    }
+  }
+  return ink ? 1 - dark / ink : 0;
+}
+
+// 잠깐만 보였고 확연히 겹쳐 보이는 항목 중, 시간상 이웃한 깨끗한 페이지와 닮은 것만 제거.
+// 겹친 프레임이 그 페이지의 유일한 기록이면 페이지를 잃지 않도록 남긴다.
+function dropTransitionEntries(entries, interval, threshold) {
+  if (entries.length < 2) return entries;
+  const stable = entries.filter((e) => e.count >= 2).map((e) => e.ghost);
+  const base = median(stable.length ? stable : entries.map((e) => e.ghost));
+  const limit = Math.max(base * GHOST_RATIO, base + GHOST_MIN_DIFF);
+  const maxCount = Math.max(1, Math.ceil(TRANSIENT_SEC / interval - 1e-9));
+  const cand = new Set();
+  entries.forEach((e, i) => {
+    if (e.count <= maxCount && e.last - e.first <= TRANSIENT_SEC + 1e-9 && e.ghost > limit) cand.add(i);
+  });
+  const near = 2 * threshold;
+  const drop = new Set();
+  for (const i of cand) {
+    let prev = i - 1;
+    while (prev >= 0 && cand.has(prev)) prev--;
+    let next = i + 1;
+    while (next < entries.length && cand.has(next)) next++;
+    const close = [prev, next].some(
+      (j) => j >= 0 && j < entries.length && hamming(entries[i].hash, entries[j].hash) < near
+    );
+    if (close) drop.add(i);
+  }
+  return entries.filter((_, i) => !drop.has(i));
+}
+
 function hamming(a, b) {
   let d = 0;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
@@ -278,13 +398,14 @@ function getCroppedImages() {
 // ──────────────────────────────────────────────
 async function exportPngZip() {
   const imgs = getCroppedImages();
+  const base = exportBaseName();
   const zip = new JSZip();
   imgs.forEach((c, i) => {
-    const name = `score_${String(i + 1).padStart(3, "0")}.png`;
+    const name = `${base}_${String(i + 1).padStart(3, "0")}.png`;
     zip.file(name, dataURLToBase64(c.toDataURL("image/png")), { base64: true });
   });
   const blob = await zip.generateAsync({ type: "blob" });
-  downloadBlob(blob, "score_images.zip");
+  downloadBlob(blob, `${base}.zip`);
 }
 
 function exportAutoPdf(marginMm, spacingMm) {
@@ -305,7 +426,7 @@ function exportAutoPdf(marginMm, spacingMm) {
     pdf.addImage(c.toDataURL("image/png"), "PNG", marginMm, y, dispW, dispH);
     y += dispH + spacingMm;
   });
-  pdf.save("score_auto_layout.pdf");
+  pdf.save(`${exportBaseName()}.pdf`);
 }
 
 function exportIndividualPdf() {
@@ -332,7 +453,7 @@ function exportIndividualPdf() {
     const y = (pageH - dispH) / 2;
     pdf.addImage(c.toDataURL("image/png"), "PNG", x, y, dispW, dispH);
   });
-  pdf.save("score_individual.pdf");
+  pdf.save(`${exportBaseName()}_개별.pdf`);
 }
 
 // ──────────────────────────────────────────────
@@ -442,7 +563,8 @@ function renderGrid() {
   grid.innerHTML = "";
   state.frames.forEach((f, i) => {
     const cropped = applyCrop(f.canvas, effectiveCrop(i));
-    const img = el("img", { src: cropped.toDataURL("image/png") });
+    const img = el("img", { src: cropped.toDataURL("image/png"), title: "클릭하여 크게 보기" });
+    img.addEventListener("click", () => openLightbox(i));
 
     const checkbox = el("input", { type: "checkbox" });
     checkbox.checked = f.selected;
@@ -522,6 +644,72 @@ function clampPct(v) {
 }
 
 // 개별 카드 미리보기만 갱신 (전체 재렌더 없이)
+// ──────────────────────────────────────────────
+// 프레임 크게 보기 (라이트박스)
+// ──────────────────────────────────────────────
+let lbIndex = -1;
+
+function openLightbox(i) {
+  lbIndex = i;
+  const f = state.frames[i];
+  $("#lbImg").src = applyCrop(f.canvas, effectiveCrop(i)).toDataURL("image/png");
+  $("#lbCaption").textContent = `#${i + 1} (${f.timestamp.toFixed(1)}초) · ${i + 1} / ${state.frames.length}`;
+  $("#lbSelect").checked = f.selected;
+  $("#lbPrev").disabled = i === 0;
+  $("#lbNext").disabled = i === state.frames.length - 1;
+  $("#lightbox").classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+}
+
+function closeLightbox() {
+  lbIndex = -1;
+  $("#lightbox").classList.add("hidden");
+  $("#lbBody").classList.remove("actual");
+  $("#lbActual").textContent = "원본 크기";
+  document.body.style.overflow = "";
+}
+
+function setupLightbox() {
+  const toggleActual = () => {
+    const actual = $("#lbBody").classList.toggle("actual");
+    $("#lbActual").textContent = actual ? "화면에 맞춤" : "원본 크기";
+  };
+  $("#lbClose").addEventListener("click", closeLightbox);
+  $("#lbActual").addEventListener("click", toggleActual);
+  $("#lbImg").addEventListener("click", toggleActual);
+  $("#lbPrev").addEventListener("click", () => lbIndex > 0 && openLightbox(lbIndex - 1));
+  $("#lbNext").addEventListener(
+    "click",
+    () => lbIndex < state.frames.length - 1 && openLightbox(lbIndex + 1)
+  );
+  $("#lbBody").addEventListener("click", (e) => {
+    if (e.target.id === "lbBody") closeLightbox();
+  });
+  $("#lbSelect").addEventListener("change", (e) => {
+    if (lbIndex < 0) return;
+    state.frames[lbIndex].selected = e.target.checked;
+    const card = $$("#frameGrid .frame-card")[lbIndex];
+    if (card) {
+      card.classList.toggle("deselected", !e.target.checked);
+      card.querySelector('input[type="checkbox"]').checked = e.target.checked;
+    }
+    updateExportSummary();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (lbIndex < 0) return;
+    if (e.key === "Escape") closeLightbox();
+    else if (e.key === "ArrowLeft") $("#lbPrev").click();
+    else if (e.key === "ArrowRight") $("#lbNext").click();
+  });
+
+  // 썸네일 보기 크기 (1: 작게 ~ 4: 한 줄에 하나)
+  const sizes = { 1: "220px", 2: "340px", 3: "520px", 4: "100%" };
+  const zoom = $("#thumbZoom");
+  const applyZoom = () => $("#frameGrid").style.setProperty("--thumb", sizes[zoom.value]);
+  zoom.addEventListener("input", applyZoom);
+  applyZoom();
+}
+
 function renderGridCard(i) {
   const cards = $$("#frameGrid .frame-card");
   const card = cards[i];
@@ -556,6 +744,8 @@ function showResults() {
   renderGrid();
   updateExportSummary();
   $("#resultCount").textContent = `추출된 악보 프레임 (${state.frames.length}개)`;
+  // 내보내기 파일 이름 기본값 = 영상 이름에서 추정한 곡 이름
+  $("#exportName").value = guessSongTitle(state.sourceName);
   $("#resultsSection").scrollIntoView({ behavior: "smooth" });
 }
 
@@ -680,6 +870,7 @@ async function downloadViaHelper(url, maxHeight, ui) {
 
   ui.setProgress(1);
   ui.addLog(`다운로드 완료 (${(job.size / 1024 / 1024).toFixed(1)} MB)`);
+  state.sourceName = job.title || "";
   const fileRes = await fetch(`${api}/jobs/${job.id}/file`);
   if (!fileRes.ok) throw new Error("다운로드된 영상을 가져오지 못했습니다.");
   return await fileRes.blob();
@@ -687,6 +878,7 @@ async function downloadViaHelper(url, maxHeight, ui) {
 
 async function runFromYoutube(url) {
   const ui = statusUI(true);
+  state.sourceName = "";
   if (!helper.base && !(await detectHelper())) {
     ui.addLog("❌ 로컬 도우미를 찾을 수 없습니다. 위 안내에 따라 도우미를 실행해주세요.");
     return;
@@ -749,8 +941,8 @@ async function runExtraction(file, { append = false } = {}) {
 
   addLog(`총 ${timestamps.length}개 지점에서 프레임을 확인합니다...`);
 
-  const keptFrames = [];
-  const keptHashes = [];
+  // 같은 페이지 묶음: { canvas, timestamp, hash, ghost, first, last, count }
+  const entries = [];
   let scoreCount = 0;
 
   for (let idx = 0; idx < timestamps.length; idx++) {
@@ -766,14 +958,31 @@ async function runExtraction(file, { append = false } = {}) {
     if (isScoreFrame(gray, detW, detH, brightness)) {
       scoreCount++;
       const h = phash(bigCanvas);
-      const unique = keptHashes.every((eh) => hamming(h, eh) >= hashThresh);
-      if (unique) {
+      const g = ghostScore(gray);
+      const ts = timestamps[idx];
+      let best = null;
+      let bestD = hashThresh;
+      for (const e of entries) {
+        const d = hamming(h, e.hash);
+        if (d < bestD) {
+          best = e;
+          bestD = d;
+        }
+      }
+      if (!best) {
         const copy = el("canvas", {});
         copy.width = storeW;
         copy.height = storeH;
         copy.getContext("2d").drawImage(bigCanvas, 0, 0);
-        keptFrames.push({ canvas: copy, timestamp: timestamps[idx], selected: true });
-        keptHashes.push(h);
+        entries.push({ canvas: copy, timestamp: ts, hash: h, ghost: g, first: ts, last: ts, count: 1 });
+      } else {
+        best.count++;
+        best.last = ts;
+        // 같은 페이지라면 더 깨끗한(덜 겹친) 프레임으로 교체
+        if (g < best.ghost - REPLACE_MARGIN) {
+          best.canvas.getContext("2d").drawImage(bigCanvas, 0, 0);
+          Object.assign(best, { timestamp: ts, hash: h, ghost: g });
+        }
       }
     }
 
@@ -783,9 +992,17 @@ async function runExtraction(file, { append = false } = {}) {
 
   URL.revokeObjectURL(video.src);
 
+  const keptFrames = dropTransitionEntries(entries, interval, hashThresh).map((e) => ({
+    canvas: e.canvas,
+    timestamp: e.timestamp,
+    selected: true,
+  }));
+  const dropped = entries.length - keptFrames.length;
+
   addLog(`악보 프레임 ${scoreCount}개 감지됨`);
   addLog(
-    `고유 프레임 ${keptFrames.length}개 (중복 ${scoreCount - keptFrames.length}개 제거)`
+    `고유 프레임 ${keptFrames.length}개 (중복 ${scoreCount - entries.length}개 제거` +
+      (dropped ? `, 페이지 전환 중 겹친 프레임 ${dropped}개 제외)` : ")")
   );
 
   if (keptFrames.length === 0) {
@@ -804,6 +1021,8 @@ async function runExtraction(file, { append = false } = {}) {
 // 이벤트 바인딩
 // ──────────────────────────────────────────────
 function bindEvents() {
+  setupLightbox();
+
   // 입력 방식 전환 (YouTube 링크 / 파일 업로드)
   let inputMode = "url";
   $$(".seg-btn").forEach((b) =>
@@ -860,7 +1079,10 @@ function bindEvents() {
     btn.textContent = "추출 중...";
     try {
       if (useUrl) await runFromYoutube(url);
-      else await runExtraction(file);
+      else {
+        state.sourceName = file.name;
+        await runExtraction(file);
+      }
     } catch (e) {
       console.error(e);
       alert("추출 중 오류: " + e.message);
