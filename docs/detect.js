@@ -216,10 +216,33 @@
     }
   }
 
-  // 오선과 긴 세로줄을 뺀 음표·가사의 픽셀 지도 (1 = 잉크)
-  function signature(mask) {
+  // 폭 k 창의 이동 최댓값(sign=1)·최솟값(-1)을 제자리에서 계산. step 은 옆 픽셀까지 거리(가로 1, 세로 w),
+  // step 이 음수면 창이 왼쪽·위로 열린다. 창을 두 배씩 늘려 가므로 창이 커도 빠르다
+  function slide(a, step, k, sign) {
+    const n = a.length;
+    for (let size = 1; size < k; ) {
+      const add = Math.min(size, k - size);
+      const o = Math.abs(step) * add;
+      if (step > 0 && sign > 0) for (let i = 0; i < n - o; i++) { if (a[i + o] > a[i]) a[i] = a[i + o]; }
+      else if (step > 0) for (let i = 0; i < n - o; i++) { if (a[i + o] < a[i]) a[i] = a[i + o]; }
+      else if (sign > 0) for (let i = n - 1; i >= o; i--) { if (a[i - o] > a[i]) a[i] = a[i - o]; }
+      else for (let i = n - 1; i >= o; i--) { if (a[i - o] < a[i]) a[i] = a[i - o]; }
+      size += add;
+    }
+  }
+
+  /*
+   * 오선과 긴 세로줄을 뺀 음표·가사의 픽셀 지도 (1 = 잉크).
+   * 진행 표시 칸의 가장자리도 주변 평균보다 어두워 잉크로 잡히므로, 글자보다 큰 얼룩은 남기고
+   * 글자만 메운 바탕과 비교해 실제로 어두운(밝은) 것만 남긴다.
+   */
+  function signature(gray, mask, w, dir) {
+    const k = 2 * Math.max(5, Math.round(w / 96)) + 1;
+    const bg = new Uint8Array(gray);
+    for (const step of [1, w]) slide(bg, step, k, dir);
+    for (const step of [-1, -w]) slide(bg, step, k, -dir);
     const sig = new Uint8Array(mask.length);
-    for (let i = 0; i < mask.length; i++) if (mask[i] === 1) sig[i] = 1;
+    for (let i = 0; i < mask.length; i++) if (mask[i] === 1 && (bg[i] - gray[i]) * dir >= INK_C) sig[i] = 1;
     return sig;
   }
 
@@ -249,6 +272,18 @@
       if (hit[k] >= ink[k] * BLOCK_SAME) kept += ink[k];
     }
     return total ? kept / total : 1;
+  }
+
+  // sig 자리의 평균 밝기. 같은 페이지라도 나타나거나 사라지는 중이면 잉크가 옅다
+  function inkLevel(gray, sig) {
+    let sum = 0;
+    let n = 0;
+    for (let i = 0; i < sig.length; i++)
+      if (sig[i]) {
+        sum += gray[i];
+        n++;
+      }
+    return n ? sum / n : 0;
   }
 
   // a 의 잉크 중 b 나 c 에도 있는 비율. 앞뒤 페이지가 겹친 화면이면 1 에 가깝다
@@ -332,12 +367,12 @@
       if (paperRatio < minPaper) continue;
       markTallLines(mask, w, h);
       const content = contentBox(gray, mask, w, h, paper);
-      return { isScore: true, staves, box, paper, paperRatio, dark: dir < 0, content, sig: signature(mask) };
+      return { isScore: true, staves, box, paper, paperRatio, dark: dir < 0, content, sig: signature(gray, mask, w, dir) };
     }
     return { isScore: false, staves: [], sig: null };
   }
 
-  const api = { toGray, analyze, similarity, coveredBy };
+  const api = { toGray, analyze, similarity, coveredBy, inkLevel };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.ScoreDetect = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);
