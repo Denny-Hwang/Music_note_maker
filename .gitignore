@@ -21,3 +21,7 @@ temp/
 Thumbs.db
 *.log
 .venv-local/
+bench/pages/
+bench/vids/
+bench/result.jsonl
+node_modules/
