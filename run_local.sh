@@ -4,9 +4,13 @@
 set -e
 cd "$(dirname "$0")"
 
-PY=python3
-command -v "$PY" >/dev/null 2>&1 || PY=python
-if ! command -v "$PY" >/dev/null 2>&1; then
+# yt-dlp 는 Python 3.10 이상이 필요한데 macOS 기본 python3 는 3.9 일 수 있다
+PY=""
+for c in "${PYTHON:-}" python3 python3.14 python3.13 python3.12 python3.11 python3.10 python; do
+  [ -n "$c" ] && command -v "$c" >/dev/null 2>&1 || continue
+  if "$c" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then PY="$c"; break; fi
+done
+if [ -z "$PY" ]; then
   echo "Python 3.10 이상이 필요합니다: https://www.python.org/downloads/"
   exit 1
 fi

@@ -1046,10 +1046,15 @@ const HELPER_DEFAULT = "http://127.0.0.1:8765";
 const YT_RE =
   /^https?:\/\/(?:(?:www\.|m\.|music\.)?youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/|live\/)|youtu\.be\/)[\w-]+/i;
 
-const helper = { base: null, version: "" };
+const helper = { base: null, version: "", js: true };
 
 function isYoutubeUrl(u) {
   return YT_RE.test(u.trim());
+}
+
+// 공유하거나 붙여넣은 글에서 YouTube 링크만 골라낸다 ("제목 https://youtu.be/..." 같은 글)
+function findYoutubeUrl(text) {
+  return (String(text || "").match(/https?:\/\/[^\s<>"']+/g) || []).find(isYoutubeUrl) || "";
 }
 
 async function probeHelper(base) {
@@ -1067,11 +1072,12 @@ async function probeHelper(base) {
   }
 }
 
-// 도우미가 이 페이지를 직접 서빙 중이면 같은 origin, 아니면(GitHub Pages 등) 기본 포트 확인
+// 도우미가 이 페이지를 직접 서빙 중이면 같은 origin, 아니면(GitHub Pages 등) 기본 포트 확인.
+// 폰에는 도우미가 없으므로 기본 포트를 찾지 않는다 (권한 창만 뜬다)
 async function detectHelper() {
   const candidates = [];
-  if (["127.0.0.1", "localhost"].includes(location.hostname)) candidates.push(location.origin);
-  if (!candidates.includes(HELPER_DEFAULT)) candidates.push(HELPER_DEFAULT);
+  if (/^https?:$/.test(location.protocol) && !/\.github\.io$/.test(location.hostname)) candidates.push(location.origin);
+  if (!IS_MOBILE && !candidates.includes(HELPER_DEFAULT)) candidates.push(HELPER_DEFAULT);
 
   helper.base = null;
   for (const base of candidates) {
@@ -1079,6 +1085,7 @@ async function detectHelper() {
     if (info) {
       helper.base = base;
       helper.version = info.ytdlp || "";
+      helper.js = info.js !== false; // 예전 도우미는 이 값을 보내지 않는다
       break;
     }
   }
@@ -1088,14 +1095,57 @@ async function detectHelper() {
 
 function renderHelperStatus() {
   const ok = $("#helperOk");
-  const missing = $("#helperMissing");
   ok.classList.toggle("hidden", !helper.base);
-  missing.classList.toggle("hidden", !!helper.base);
+  $("#helperMissing").classList.toggle("hidden", !!helper.base || IS_MOBILE);
+  $("#helperMobile").classList.toggle("hidden", !!helper.base || !IS_MOBILE);
   if (helper.base) {
     ok.textContent =
-      "✅ 로컬 도우미 연결됨 — 링크만 넣고 추출을 시작하세요." +
-      (helper.version ? ` (yt-dlp ${helper.version})` : "");
+      "✅ 도우미 연결됨 — 링크만 넣고 추출을 시작하세요." +
+      (helper.version ? ` (yt-dlp ${helper.version})` : "") +
+      (helper.js ? "" : " 도우미 컴퓨터에 deno 가 없어 받지 못하는 영상이 있을 수 있습니다.");
   }
+}
+
+// 폰에서 GitHub Pages 주소로 들어왔을 때, 적어 둔 내 도우미 주소로 넘어간다
+const MY_HELPER_KEY = "myHelper";
+function helperAddress(text) {
+  try {
+    const u = new URL(/^https?:\/\//i.test(text.trim()) ? text.trim() : `https://${text.trim()}`);
+    return u.protocol === "https:" && u.hostname.includes(".") ? u.origin : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+function setupMyHelper() {
+  const input = $("#myHelper");
+  try {
+    input.value = localStorage.getItem(MY_HELPER_KEY) || "";
+  } catch (e) {
+    // 저장소를 막아 둔 브라우저에서는 매번 적는다
+  }
+  $("#openMyHelper").addEventListener("click", () => {
+    const base = helperAddress(input.value);
+    if (!base) {
+      alert("도우미 주소를 확인해주세요. 예: https://내컴퓨터.xxxx.ts.net:8444");
+      return;
+    }
+    try {
+      localStorage.setItem(MY_HELPER_KEY, base);
+    } catch (e) {
+      // 저장하지 못해도 여는 데는 문제없다
+    }
+    const link = findYoutubeUrl($("#ytUrl").value);
+    location.href = `${base}/${link ? `?url=${encodeURIComponent(link)}` : ""}`;
+  });
+}
+
+// 유튜브 앱에서 공유하면 링크가 주소에 붙어 온다. 안드로이드는 url 대신 text 에 넣는 일이 많다
+function takeSharedLink() {
+  const q = new URLSearchParams(location.search);
+  const link = ["url", "text", "title"].map((k) => findYoutubeUrl(q.get(k))).find(Boolean) || "";
+  if (["url", "text", "title"].some((k) => q.has(k))) history.replaceState(null, "", location.pathname);
+  return link;
 }
 
 function describeDownloadError(job) {
@@ -1109,6 +1159,24 @@ function describeDownloadError(job) {
     default:
       return "영상 다운로드 실패: " + (job.error || "알 수 없는 오류");
   }
+}
+
+// 폰은 화면이 꺼지거나 다른 앱으로 가면 연결이 잠깐 끊긴다. 곧바로 포기하지 않고 다시 시도한다
+const RETRY_WAIT_MS = 2000;
+async function retry(times, fn) {
+  for (let k = 1; ; k++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (k >= times || e.final) throw e;
+      await new Promise((r) => setTimeout(r, RETRY_WAIT_MS));
+    }
+  }
+}
+
+// 되풀이해도 소용없는 오류
+function finalError(message) {
+  return Object.assign(new Error(message), { final: true });
 }
 
 async function downloadViaHelper(url, maxHeight, ui) {
@@ -1131,18 +1199,27 @@ async function downloadViaHelper(url, maxHeight, ui) {
   while (job.status === "downloading") {
     ui.setProgress(job.progress);
     await new Promise((r) => setTimeout(r, 500));
-    const poll = await fetch(`${api}/jobs/${job.id}`, { cache: "no-store" });
-    job = await poll.json();
-    if (!poll.ok) throw new Error(job.error || "다운로드 상태를 확인할 수 없습니다.");
+    job = await retry(30, async () => {
+      const poll = await fetch(`${api}/jobs/${job.id}`, { cache: "no-store" });
+      const state = await poll.json();
+      if (!poll.ok) throw finalError(state.error || "다운로드 상태를 확인할 수 없습니다.");
+      return state;
+    });
   }
   if (job.status === "error") throw new Error(describeDownloadError(job));
 
   ui.setProgress(1);
   ui.addLog(`다운로드 완료 (${(job.size / 1024 / 1024).toFixed(1)} MB)`);
   state.sourceName = job.title || "";
-  const fileRes = await fetch(`${api}/jobs/${job.id}/file`);
-  if (!fileRes.ok) throw new Error("다운로드된 영상을 가져오지 못했습니다.");
-  return await fileRes.blob();
+  const blob = await retry(3, async () => {
+    const res = await fetch(`${api}/jobs/${job.id}/file`);
+    if (!res.ok) throw finalError("다운로드된 영상을 가져오지 못했습니다.");
+    const body = await res.blob();
+    if (body.size !== job.size) throw new Error("영상을 끝까지 받지 못했습니다. 다시 시도해주세요.");
+    return body;
+  });
+  fetch(`${api}/jobs/${job.id}`, { method: "DELETE" }).catch(() => {}); // 도우미의 임시 파일 지우기
+  return blob;
 }
 
 async function runFromYoutube(url) {
@@ -1154,11 +1231,14 @@ async function runFromYoutube(url) {
   }
   ui.addLog("YouTube 영상을 다운로드하는 중...");
   let blob;
+  const screenOff = await keepScreenOn();
   try {
     blob = await downloadViaHelper(url, parseInt($("#maxRes").value, 10), ui);
   } catch (e) {
     ui.addLog("❌ " + e.message);
     return;
+  } finally {
+    screenOff();
   }
   await runExtraction(blob, { append: true });
 }
@@ -1466,11 +1546,14 @@ function bindEvents() {
   };
   $$(".seg-btn").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
 
-  // 도우미는 PC 프로그램이라 폰에서는 찾지 않고(권한 창만 뜬다) 파일 업로드부터 보여준다
-  if (IS_MOBILE) {
-    setMode("file");
-    $("#helperMobile").classList.remove("hidden");
-  } else detectHelper();
+  // 폰에서는 도우미가 보여 주는 페이지일 때만 링크 입력부터, 아니면 파일 업로드부터 보여준다
+  setupMyHelper();
+  const shared = takeSharedLink();
+  $("#ytUrl").value = shared;
+  if (IS_MOBILE && !shared) setMode("file");
+  detectHelper().then((found) => {
+    if (IS_MOBILE && found && !extraction.running && !$("#videoFile").files.length) setMode("url");
+  });
   $("#helperRetry").addEventListener("click", async (e) => {
     e.target.disabled = true;
     await detectHelper();
@@ -1478,7 +1561,7 @@ function bindEvents() {
   });
   // 도우미를 나중에 켜고 돌아왔을 때 자동으로 다시 확인
   window.addEventListener("focus", () => {
-    if (!helper.base && !IS_MOBILE && !extraction.running) detectHelper();
+    if (!helper.base && !extraction.running) detectHelper();
   });
   $("#ytUrl").addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("#extractBtn").click();
@@ -1505,10 +1588,10 @@ function bindEvents() {
   // 추출 시작
   $("#extractBtn").addEventListener("click", async () => {
     const useUrl = inputMode === "url";
-    const url = $("#ytUrl").value.trim();
+    const url = findYoutubeUrl($("#ytUrl").value) || $("#ytUrl").value.trim();
     const file = $("#videoFile").files[0];
-    if (useUrl && IS_MOBILE) {
-      alert("폰에서는 링크로 바로 추출할 수 없습니다. 영상 파일을 올려주세요.");
+    if (useUrl && IS_MOBILE && !helper.base) {
+      alert("이 주소에서는 폰으로 링크를 바로 추출할 수 없습니다. 내 도우미 주소로 열거나 영상 파일을 올려주세요.");
       return;
     }
     if (useUrl && !isYoutubeUrl(url)) {

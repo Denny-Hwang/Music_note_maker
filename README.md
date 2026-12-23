@@ -22,10 +22,10 @@ Open Video Downloader, ytDownloader 같은 데스크톱 앱이 잘 동작하는 
 ./run_local.sh
 ```
 
-- Python 3.10+ 만 있으면 됩니다. 최초 1회 가상환경(`.venv-local`)을 만들고, **실행할 때마다 yt-dlp를 최신 버전으로 갱신**합니다(YouTube 변경 대응).
+- Python 3.10+ 와 deno 2.3+(또는 node 22+)가 필요합니다. deno 는 yt-dlp 가 YouTube 를 풀 때 쓰며, 없으면 받지 못하는 영상이 있습니다. 최초 1회 가상환경(`.venv-local`)을 만들고, **실행할 때마다 yt-dlp를 최신 버전으로 갱신**합니다(YouTube 변경 대응).
 - 브라우저에서 `http://127.0.0.1:8765` 가 자동으로 열립니다. 링크를 붙여넣고 **악보 추출 시작**만 누르면 다운로드 → 추출이 이어서 진행됩니다.
 - 도우미가 켜져 있는 동안에는 GitHub Pages에 배포된 페이지도 도우미를 자동 감지해 링크 입력을 사용할 수 있습니다(브라우저가 로컬 네트워크 접근 허용을 물으면 허용). Safari 등 일부 브라우저는 이를 막으므로 그때는 `http://127.0.0.1:8765` 를 직접 여세요.
-- 받은 영상은 임시 폴더에 저장되었다가 브라우저로 넘긴 직후 삭제됩니다. 외부 서버로는 아무것도 전송되지 않습니다.
+- 받은 영상은 임시 폴더에 저장되었다가 브라우저가 다 받으면 삭제됩니다(넘기지 못한 파일은 30분 뒤 삭제). 외부 서버로는 아무것도 전송되지 않습니다.
 
 | 옵션 | 설명 |
 |------|------|
@@ -35,6 +35,18 @@ Open Video Downloader, ytDownloader 같은 데스크톱 앱이 잘 동작하는 
 | `--no-browser` | 브라우저 자동 열기 끄기 |
 
 > 도우미는 `127.0.0.1` 에만 바인딩되고, 허용된 origin의 요청과 YouTube 주소만 받습니다.
+
+## 📱 폰에서 링크로 추출하기
+
+늘 켜 두는 맥에 도우미를 설치하면, 폰에서는 링크만 붙이고(또는 유튜브 앱에서 공유하고) PDF를 받습니다. 폰과 맥은 [Tailscale](https://tailscale.com/)로 이어지며, 인터넷에는 공개되지 않고 내 Tailscale 로그인으로 온 요청만 받습니다.
+
+```bash
+python3 mac_setup.py install     # 설치하고 폰에서 열 주소 보기
+python3 mac_setup.py status
+python3 mac_setup.py uninstall   # 되돌리기
+```
+
+준비물과 자세한 순서, 문제가 생겼을 때 볼 것은 [MAC_PHONE.md](MAC_PHONE.md)에 있습니다.
 
 > 웹앱과 Streamlit 앱의 추출 방식은 다릅니다. 웹앱(`docs/detect.js`)이 새 방식이고, Streamlit 앱은 예전 방식(밝기 + 가로줄 + perceptual hash)을 그대로 씁니다.
 
