@@ -1072,11 +1072,11 @@ async function probeHelper(base) {
   }
 }
 
-// 도우미가 이 페이지를 직접 서빙 중이면 같은 origin, 아니면(GitHub Pages 등) 기본 포트 확인.
+// 도우미가 이 페이지를 직접 서빙 중이면 같은 origin, 아니면(Cloudflare, GitHub Pages) 기본 포트 확인.
 // 폰에는 도우미가 없으므로 기본 포트를 찾지 않는다 (권한 창만 뜬다)
 async function detectHelper() {
   const candidates = [];
-  if (/^https?:$/.test(location.protocol) && !/\.github\.io$/.test(location.hostname)) candidates.push(location.origin);
+  if (/^https?:$/.test(location.protocol) && !/\.(workers\.dev|github\.io)$/.test(location.hostname)) candidates.push(location.origin);
   if (!IS_MOBILE && !candidates.includes(HELPER_DEFAULT)) candidates.push(HELPER_DEFAULT);
 
   helper.base = null;
@@ -1106,7 +1106,7 @@ function renderHelperStatus() {
   }
 }
 
-// 폰에서 GitHub Pages 주소로 들어왔을 때, 적어 둔 내 도우미 주소로 넘어간다
+// 폰에서 공개 웹앱 주소로 들어왔을 때, 적어 둔 내 도우미 주소로 넘어간다
 const MY_HELPER_KEY = "myHelper";
 function helperAddress(text) {
   try {

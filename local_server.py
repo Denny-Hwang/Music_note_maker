@@ -8,7 +8,7 @@ Open Video Downloader / ytDownloader 같은 데스크톱 앱처럼, 내 PC에서
     python local_server.py          # http://127.0.0.1:8765 에서 웹앱이 열립니다
 
 - 웹앱(docs/)을 같은 주소에서 함께 서빙하므로, 링크 입력 → 추출이 한 화면에서 끝난다.
-- GitHub Pages에 배포된 웹앱도 이 도우미가 켜져 있으면 자동으로 감지해 사용한다.
+- 인터넷에 배포된 웹앱도 이 도우미가 켜져 있으면 자동으로 감지해 사용한다.
 - 폰에서 쓰려면 mac_setup.py 로 맥에 설치한다. 도우미는 그대로 127.0.0.1 에만 열려 있고,
   Tailscale Serve 가 내 기기에서 온 요청만 넘겨준다 (--allow-host, --allow-user).
 - 표준 라이브러리 + yt-dlp 만 필요하다 (streamlit/opencv 불필요).
@@ -35,6 +35,8 @@ import ytdl
 
 APP_ID = "music-note-maker"
 DEFAULT_PORT = 8765
+# 이 도우미를 쓸 수 있는 공개 웹앱 주소 (Cloudflare, 옛 GitHub Pages)
+WEB_ORIGINS = ["https://score-extractor.sungjoo420.workers.dev", "https://denny-hwang.github.io"]
 DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
 JOB_TTL_SEC = 30 * 60  # 완료 후 가져가지 않은 영상은 30분 뒤 삭제
 # Tailscale Serve 를 거쳐 온 요청에 붙는 헤더. Host 가 무엇이든 이것이 있으면 바깥에서 온 것이다
@@ -385,7 +387,7 @@ def main():
     ap.add_argument(
         "--allow-origin",
         action="append",
-        default=["https://denny-hwang.github.io"],
+        default=list(WEB_ORIGINS),
         help="이 도우미를 사용할 수 있는 웹페이지 origin (여러 번 지정 가능)",
     )
     ap.add_argument(

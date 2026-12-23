@@ -51,13 +51,13 @@
 2. **(직접)** 설치가 알려 준 주소를 크롬에서 열고, 메뉴에서 **홈 화면에 추가 → 설치**를 누릅니다.
 3. 유튜브 앱에서 **공유 → 악보추출기**를 고르거나, 링크를 붙여 넣고 **악보 추출 시작**을 누릅니다.
 
-이미 쓰던 `denny-hwang.github.io` 주소에서도 **내 도우미 주소**에 한 번 적어 두면 단추 하나로 넘어갑니다.
+[웹앱](https://score-extractor.sungjoo420.workers.dev/)에서도 **내 도우미 주소**에 한 번 적어 두면 단추 하나로 넘어갑니다.
 
 ## 알아 둘 것
 
 - 맥이 꺼지거나 잠들거나 로그아웃되어 있으면 폰에서 열리지 않습니다. `status` 가 잠자기 설정을 알려 줍니다. **(직접)** 시스템 설정에서 자동 잠자기를 끄면 됩니다.
 - 하루에 한 번 쉬는 틈에 다시 켜지면서 yt-dlp 를 갱신합니다.
-- 앱을 새 버전으로 바꾸기: `git pull && python3 mac_setup.py install`
+- 앱을 새 버전으로 바꾸기: `git pull && python3 mac_setup.py install` (저장소가 비공개면 맥에 GitHub 로그인이 필요합니다)
 - 되돌리기: `python3 mac_setup.py uninstall`. 다른 용도의 Tailscale 주소는 건드리지 않습니다.
 - 기록: `~/Library/Logs/music-note-helper.log`
 - YouTube 약관은 YouTube 와 권리자의 허락, 또는 법이 허용하는 경우가 아니면 내려받기를 금합니다.

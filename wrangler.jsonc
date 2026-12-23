@@ -1,0 +1,10 @@
+// Cloudflare Workers 배포 설정. 순서와 이유는 CLOUDFLARE.md.
+{
+  // Cloudflare에서 저장소를 연결할 때 적는 이름과 같아야 한다. 다르면 빌드가 실패한다.
+  // 주소가 https://<이 이름>.<계정 서브도메인>.workers.dev/ 가 된다.
+  "name": "score-extractor",
+  "compatibility_date": "2026-12-22",
+  "workers_dev": true,
+  // 정적 파일만 올린다. 이 폴더에 넣은 것은 모두 공개된다.
+  "assets": { "directory": "./docs" }
+}

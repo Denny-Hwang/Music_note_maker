@@ -2,14 +2,14 @@
 
 악보 영상에서 악보 화면만 골라 A4 PDF나 이미지로 저장합니다.
 
-**바로 쓰기: https://denny-hwang.github.io/Music_note_maker/** (설치 없음, 폰에서도 영상 파일을 올려 쓸 수 있음)
+**바로 쓰기: https://score-extractor.sungjoo420.workers.dev/** (설치 없음, 폰에서도 영상 파일을 올려 쓸 수 있음)
 
 세 가지 실행 방식을 제공합니다:
 
 | 버전 | 실행 | 특징 |
 |------|------|------|
 | **웹앱 + 로컬 도우미** (권장) | `run_local.bat` / `./run_local.sh` | **YouTube 링크만 넣으면 바로 추출.** 내 PC에서 yt-dlp로 받아 차단이 거의 없음 |
-| **정적 웹앱** (`docs/`) | GitHub Pages / 브라우저 | 설치 불필요. 영상 업로드 방식 (로컬 도우미가 켜져 있으면 링크 입력도 자동 활성화) |
+| **정적 웹앱** (`docs/`) | [웹 주소](https://score-extractor.sungjoo420.workers.dev/) / 브라우저 | 설치 불필요. 영상 업로드 방식 (로컬 도우미가 켜져 있으면 링크 입력도 자동 활성화) |
 | **Streamlit 앱** (`app.py`) | `streamlit run app.py` | Python 서버 기반. 클라우드 배포 시 YouTube가 서버 IP를 차단할 수 있음 |
 
 ## ⚡ YouTube 링크로 바로 추출하기 (로컬 도우미)
@@ -24,14 +24,14 @@ Open Video Downloader, ytDownloader 같은 데스크톱 앱이 잘 동작하는 
 
 - Python 3.10+ 와 deno 2.3+(또는 node 22+)가 필요합니다. deno 는 yt-dlp 가 YouTube 를 풀 때 쓰며, 없으면 받지 못하는 영상이 있습니다. 최초 1회 가상환경(`.venv-local`)을 만들고, **실행할 때마다 yt-dlp를 최신 버전으로 갱신**합니다(YouTube 변경 대응).
 - 브라우저에서 `http://127.0.0.1:8765` 가 자동으로 열립니다. 링크를 붙여넣고 **악보 추출 시작**만 누르면 다운로드 → 추출이 이어서 진행됩니다.
-- 도우미가 켜져 있는 동안에는 GitHub Pages에 배포된 페이지도 도우미를 자동 감지해 링크 입력을 사용할 수 있습니다(브라우저가 로컬 네트워크 접근 허용을 물으면 허용). Safari 등 일부 브라우저는 이를 막으므로 그때는 `http://127.0.0.1:8765` 를 직접 여세요.
+- 도우미가 켜져 있는 동안에는 위 웹 주소의 페이지도 도우미를 자동 감지해 링크 입력을 사용할 수 있습니다(브라우저가 로컬 네트워크 접근 허용을 물으면 허용). Safari 등 일부 브라우저는 이를 막으므로 그때는 `http://127.0.0.1:8765` 를 직접 여세요.
 - 받은 영상은 임시 폴더에 저장되었다가 브라우저가 다 받으면 삭제됩니다(넘기지 못한 파일은 30분 뒤 삭제). 외부 서버로는 아무것도 전송되지 않습니다.
 
 | 옵션 | 설명 |
 |------|------|
-| `--port 8765` | 포트 변경 (GitHub Pages 자동 감지는 기본 포트에서만 동작) |
+| `--port 8765` | 포트 변경 (웹 주소에서의 자동 감지는 기본 포트에서만 동작) |
 | `--cookies-from-browser chrome` | 로그인/연령 확인이 필요한 영상에 브라우저 쿠키 사용 |
-| `--allow-origin https://<사용자>.github.io` | 포크해서 배포한 페이지에서 도우미를 쓰려면 origin 추가 |
+| `--allow-origin https://<내 웹앱 주소>` | 포크해서 배포한 페이지에서 도우미를 쓰려면 origin 추가 |
 | `--no-browser` | 브라우저 자동 열기 끄기 |
 
 > 도우미는 `127.0.0.1` 에만 바인딩되고, 허용된 origin의 요청과 YouTube 주소만 받습니다.
@@ -50,7 +50,7 @@ python3 mac_setup.py uninstall   # 되돌리기
 
 > 웹앱과 Streamlit 앱의 추출 방식은 다릅니다. 웹앱(`docs/detect.js`)이 새 방식이고, Streamlit 앱은 예전 방식(밝기 + 가로줄 + perceptual hash)을 그대로 씁니다.
 
-## 🌐 정적 웹 버전 (GitHub Pages)
+## 🌐 정적 웹 버전
 
 `docs/` 폴더에 있는 순수 HTML/JS 단일 페이지 앱입니다. **빌드 도구·서버·설치가 전혀 필요 없습니다.** 영상 디코딩·프레임 추출·악보 감지·중복 제거·크롭·PDF/PNG 생성까지 모두 브라우저 안에서 이루어지며, 어떤 데이터도 서버로 전송되지 않습니다.
 
@@ -63,12 +63,9 @@ npx http-server docs -p 8080
 python3 -m http.server 8080 -d docs
 ```
 
-**GitHub Pages 배포**
+**배포**
 
-1. 저장소 **Settings → Pages** 이동
-2. **Source**를 `Deploy from a branch`로 설정
-3. Branch를 `main`, 폴더를 **`/docs`**로 지정 후 저장
-4. 잠시 후 `https://<사용자>.github.io/<저장소>/` 에서 접속
+`main`에 푸시하면 Cloudflare가 테스트를 돌리고 올립니다. 설정과 저장소를 비공개로 바꿀 때 볼 것은 [CLOUDFLARE.md](CLOUDFLARE.md)에 있습니다.
 
 > **YouTube 링크에 대해**: 브라우저만으로는 유튜브 영상을 직접 받을 수 없습니다(CORS·봇 차단). 위의 **로컬 도우미**를 실행하면 링크 입력이 활성화됩니다. 도우미 없이 쓰려면 사이드바 안내에 따라 외부 다운로더(ytdown.to)로 영상을 받은 뒤 **파일 업로드**로 올리면 됩니다.
 

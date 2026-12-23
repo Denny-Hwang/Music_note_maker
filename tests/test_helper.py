@@ -31,7 +31,7 @@ class HelperTest(unittest.TestCase):
     def setUpClass(cls):
         local_server.ytdl.download_youtube_video = fake_download
         cls.httpd = local_server.build_server(
-            0, ["https://denny-hwang.github.io"], allow_hosts=[f"https://{HOST}/"], allow_users=["Me@example.com"]
+            0, local_server.WEB_ORIGINS, allow_hosts=[f"https://{HOST}/"], allow_users=["Me@example.com"]
         )
         cls.port = cls.httpd.server_address[1]
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
@@ -63,7 +63,11 @@ class HelperTest(unittest.TestCase):
     def test_origin(self):
         ok = self.call("GET", "/api/health", {**ME, "Origin": f"https://{HOST}"})
         self.assertEqual((ok[0], ok[2].getheader("Access-Control-Allow-Origin")), (200, f"https://{HOST}"))
-        self.assertEqual(self.call("GET", "/api/health", {**ME, "Origin": "https://evil.example"})[0], 403)
+        for origin in ("https://score-extractor.sungjoo420.workers.dev", "https://denny-hwang.github.io"):
+            r = self.call("GET", "/api/health", {"Origin": origin})
+            self.assertEqual((r[0], r[2].getheader("Access-Control-Allow-Origin")), (200, origin))
+        for origin in ("https://evil.example", "https://other.workers.dev"):
+            self.assertEqual(self.call("GET", "/api/health", {**ME, "Origin": origin})[0], 403)
 
     def test_download_can_be_resumed_then_deleted(self):
         s, b, _ = self.call("POST", "/api/download", ME, {"url": "https://youtu.be/abcdefghijk"})
