@@ -13,4 +13,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node --check docs/app.js && node --test
+      - run: node --check docs/app.js && node --check docs/clean.js && node --test

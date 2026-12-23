@@ -8,7 +8,7 @@
       name="description"
       content="악보 영상에서 악보 프레임을 자동 추출하고 크롭 후 PDF/PNG로 내보내는 브라우저 웹앱 (서버 불필요)"
     />
-    <link rel="stylesheet" href="styles.css?v=20" />
+    <link rel="stylesheet" href="styles.css?v=21" />
     <!-- 클라이언트 사이드 라이브러리 (로컬 번들 - 오프라인/CSP 안전) -->
     <script src="vendor/jszip.min.js"></script>
     <script src="vendor/jspdf.umd.min.js"></script>
@@ -147,6 +147,10 @@
         <div id="resultsSection" class="hidden">
           <div class="card">
             <h3 id="resultCount">찾은 악보</h3>
+            <label id="cleanRow" class="check-inline hidden">
+              <input type="checkbox" id="cleanMarks" checked />
+              지나가는 진행 표시 지우기 (<span id="cleanCount"></span>)
+            </label>
 
             <!-- 크롭 -->
             <h3>✂️ 전체 크롭 설정</h3>
@@ -325,7 +329,8 @@
       <div class="lb-body" id="lbBody"><img id="lbImg" alt="" /></div>
     </div>
 
-    <script src="detect.js?v=20"></script>
-    <script src="app.js?v=20"></script>
+    <script src="detect.js?v=21"></script>
+    <script src="clean.js?v=21"></script>
+    <script src="app.js?v=21"></script>
   </body>
 </html>

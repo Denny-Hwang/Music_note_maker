@@ -3,13 +3,14 @@
  * 서버 없이 브라우저 안에서 동작합니다.
  * 영상 업로드 → 프레임 추출 → 악보 감지 → 중복 제거 → 크롭 → PDF/PNG 내보내기
  *
- * 악보 판별과 같은 페이지 비교는 detect.js 에 있습니다.
+ * 악보 판별과 같은 페이지 비교는 detect.js, 진행 표시 지우기는 clean.js 에 있습니다.
  * YouTube 링크는 브라우저가 직접 받을 수 없으므로, 내 PC에서 실행되는
  * 로컬 도우미(local_server.py, yt-dlp)가 받아서 넘겨줍니다.
  * 도우미가 없으면 외부 다운로더 안내 + 파일 업로드로 대체합니다.
  */
 
-const { toGray, analyze, similarity, coveredBy } = ScoreDetect; // detect.js
+const { toGray, analyze, similarity, coveredBy, inkLevel } = ScoreDetect; // detect.js
+const { compose } = ScoreClean; // clean.js
 
 // 저장 프레임 최대 가로 폭. 1080p 영상은 그대로 두고, 메모리가 적은 기기만 줄인다
 const MAX_STORE_W = (navigator.deviceMemory || 8) >= 4 ? 1920 : 1280;
@@ -239,6 +240,86 @@ async function dropTransitionEntries(entries, sameThresh, sigAt) {
   const isScroll = moving.size > entries.length / 2;
   if (!isScroll) for (const e of moving) drop.add(e);
   return { kept: entries.filter((e) => !drop.has(e)), moving: isScroll };
+}
+
+// ──────────────────────────────────────────────
+// 진행 표시 지우기: 페이지가 보인 동안 화면을 여러 번 더 찍어 표시가 없는 부분끼리 합친다
+// ──────────────────────────────────────────────
+const CLEAN_STEP = 0.5;       // 찍는 간격 (초)
+const CLEAN_SEEKS = 12;       // 페이지마다 최대로 찍는 횟수
+const CLEAN_FRAMES = 9;       // 합치는 화면 수
+const CLEAN_SAME = 4;         // 가장 많이 바뀐 칸의 평균 차이가 이보다 작으면 같은 화면
+const CLEAN_COVER = 0.93;     // 대표 화면에 없는 잉크가 이보다 많이 섞이면 전환 중인 화면
+const CLEAN_FADE = 12;        // 잉크 밝기가 이만큼 다르면 나타나거나 사라지는 중인 화면
+const CLEAN_MIN = 0.0002;     // 이보다 적게 달라지면 표시가 없던 것으로 보고 원래 화면을 둔다
+
+// 24px 칸별 평균 차이 가운데 가장 큰 값. 작은 썸네일로는 놓치는 가는 막대도 잡힌다
+function blockDiff(a, b, w) {
+  const B = 24;
+  const cols = Math.ceil(w / B);
+  const sum = new Uint32Array(cols * Math.ceil(a.length / w / B));
+  for (let y = 0, i = 0; i < a.length; y++) {
+    const row = ((y / B) | 0) * cols;
+    for (let x = 0; x < w; x++, i++) sum[row + ((x / B) | 0)] += Math.abs(a[i] - b[i]);
+  }
+  return Math.max(...sum) / (B * B);
+}
+
+async function cleanEntry(video, reader, entry, { sameThresh, brightness, interval }) {
+  // 다시 나온 페이지는 가사 절이 다를 수 있으므로 가장 오래 이어진 구간만 쓴다
+  const run = entry.runs.reduce((a, b) => (b.t1 - b.t0 > a.t1 - a.t0 ? b : a));
+  // 페이지는 처음 찍힌 때보다 조금 먼저 나타나고 조금 늦게 사라진다. 그 사이도 본다
+  const from = Math.max(0, run.t0 - interval + 0.05);
+  const len = Math.min(video.duration, run.t1 + interval - 0.05) - from;
+  const { storeW: w, storeH: h, detW, detH } = reader;
+  const shots = [entry.canvas.getContext("2d").getImageData(0, 0, w, h).data];
+  const grays = [reader.grayOf(entry.canvas)];
+  const level = inkLevel(grays[0], entry.sig);
+  const steps = Math.min(CLEAN_SEEKS - 1, Math.max(2, Math.ceil(len / CLEAN_STEP)));
+  for (let k = 0; k <= steps && shots.length < CLEAN_FRAMES && !extraction.stop; k++) {
+    await seek(video, from + (len * k) / steps);
+    const gray = reader.capture();
+    // 멈춰 있는 표시는 한 번만 센다. 한 곳에 오래 머문 표시가 중앙값을 차지하지 않게 한다
+    if (grays.some((x) => blockDiff(gray, x, detW) < CLEAN_SAME)) continue;
+    const info = analyze(gray, detW, detH, brightness);
+    if (!info.isScore || similarity(info.sig, entry.sig, detW) < sameThresh) continue;
+    // 옆 페이지가 비쳐 보이거나 옅어지는 중인 화면은 빼고
+    if (coveredBy(info.sig, entry.sig) < CLEAN_COVER || Math.abs(inkLevel(gray, entry.sig) - level) > CLEAN_FADE) continue;
+    grays.push(gray);
+    shots.push(reader.pixels());
+  }
+  const { data, changed } = compose(shots, w, h, entry.dark);
+  if (changed < CLEAN_MIN) return false;
+  const c = el("canvas", {});
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d");
+  const img = ctx.createImageData(w, h);
+  img.data.set(data);
+  ctx.putImageData(img, 0, 0);
+  // 지운 결과가 여전히 같은 악보일 때만 쓴다
+  const info = analyze(reader.grayOf(c), detW, detH, brightness);
+  if (!info.isScore || similarity(info.sig, entry.sig, detW) < sameThresh) return false;
+  entry.other = await canvasBlob(entry.canvas); // 되돌리기용 원래 화면
+  entry.canvas = c;
+  entry.content = info.content;
+  entry.sig = info.sig;
+  return true;
+}
+
+function canvasBlob(canvas) {
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+}
+
+// 표시를 지운 화면과 원래 화면 맞바꾸기 (보이지 않는 쪽은 메모리를 아끼려 PNG 로 둔다)
+async function swapCleaned() {
+  for (const f of state.frames) {
+    if (!f.other) continue;
+    const bmp = await createImageBitmap(f.other);
+    f.other = await canvasBlob(f.canvas);
+    f.canvas.getContext("2d").drawImage(bmp, 0, 0);
+    bmp.close();
+  }
 }
 
 // ──────────────────────────────────────────────
@@ -912,6 +993,10 @@ function updateExportSummary() {
 
 function showResults() {
   $("#resultsSection").classList.remove("hidden");
+  const cleaned = state.frames.filter((f) => f.other).length;
+  $("#cleanRow").classList.toggle("hidden", !cleaned);
+  $("#cleanCount").textContent = `${cleaned}페이지`;
+  $("#cleanMarks").checked = true;
   $("#invertRow").classList.toggle("hidden", !state.frames.some((f) => f.dark));
   // 크롭 기준 이미지 = 첫 프레임
   state.refImage = state.frames[0].canvas;
@@ -1086,6 +1171,18 @@ const THUMB_W = 64;
 const THUMB_H = 36;
 const SAME_DIFF = 0.5; // 썸네일 평균 차이가 이보다 작으면 같은 화면
 
+let thumbCtx = null;
+function thumbOf(source) {
+  if (!thumbCtx) {
+    const c = el("canvas", {});
+    c.width = THUMB_W;
+    c.height = THUMB_H;
+    thumbCtx = c.getContext("2d", { willReadFrequently: true });
+  }
+  thumbCtx.drawImage(source, 0, 0, THUMB_W, THUMB_H);
+  return thumbCtx.getImageData(0, 0, THUMB_W, THUMB_H).data;
+}
+
 function makeFrameReader(video) {
   const vidW = video.videoWidth;
   const vidH = video.videoHeight;
@@ -1103,10 +1200,6 @@ function makeFrameReader(video) {
   det.width = detW;
   det.height = detH;
   const detCtx = det.getContext("2d", { willReadFrequently: true });
-  const th = el("canvas", {});
-  th.width = THUMB_W;
-  th.height = THUMB_H;
-  const thCtx = th.getContext("2d", { willReadFrequently: true });
 
   return {
     storeW,
@@ -1116,14 +1209,20 @@ function makeFrameReader(video) {
     big,
     // 현재 화면의 작은 썸네일 (RGB)
     thumb() {
-      thCtx.drawImage(video, 0, 0, THUMB_W, THUMB_H);
-      return thCtx.getImageData(0, 0, THUMB_W, THUMB_H).data;
+      return thumbOf(video);
     },
     // 저장용 캔버스와 감지용 grayscale
     capture() {
       bigCtx.drawImage(video, 0, 0, storeW, storeH);
-      detCtx.drawImage(big, 0, 0, detW, detH);
+      return this.grayOf(big);
+    },
+    grayOf(canvas) {
+      detCtx.drawImage(canvas, 0, 0, detW, detH);
       return toGray(detCtx.getImageData(0, 0, detW, detH));
+    },
+    // 마지막으로 capture 한 화면의 픽셀 (RGBA)
+    pixels() {
+      return bigCtx.getImageData(0, 0, storeW, storeH).data;
     },
     copy() {
       const c = el("canvas", {});
@@ -1147,9 +1246,17 @@ function thumbDiff(a, b) {
 
 // 가사 몇 글자만 바뀐 화면은 평균 차이가 작으므로 가장 크게 바뀐 점도 함께 본다
 const SAME_MAX = 12;
+const STILL_MAX = 6; // 가장 크게 바뀐 점이 이보다 작으면 진행 표시도 움직이지 않은 화면
 function thumbMax(a, b) {
   let m = 0;
   for (let i = 0; i < a.length; i += 4) m = Math.max(m, Math.abs(a[i + 1] - b[i + 1]));
+  return m;
+}
+
+// 노란 형광처럼 파랑만 크게 바뀌는 표시도 보도록 세 색을 모두 본다
+function thumbMaxRGB(a, b) {
+  let m = 0;
+  for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i]));
   return m;
 }
 
@@ -1206,6 +1313,14 @@ async function runExtraction(file, { append = false } = {}) {
   let refThumb = null;     // 마지막으로 분석한 화면의 썸네일
   let lastEntry = null;    // 마지막으로 분석한 화면이 들어간 묶음 (악보가 아니면 null)
   let lastShot = null;     // 그 화면의 분석 결과 (reader.big 에 그림이 남아 있다)
+  // 페이지가 이어서 보인 구간과, 그동안 화면 일부가 바뀌었는지(진행 표시) 기록
+  const seen = (entry, ts, thumb, continued) => {
+    const run = entry.runs[entry.runs.length - 1];
+    if (continued && run) run.t1 = ts;
+    else entry.runs.push({ t0: ts, t1: ts });
+    if (continued && !entry.varied && thumbMaxRGB(thumb, entry.lastThumb) >= STILL_MAX) entry.varied = true;
+    entry.lastThumb = thumb;
+  };
   const useShot = (entry, shot) => {
     entry.canvas.getContext("2d").drawImage(reader.big, 0, 0);
     Object.assign(entry, shot);
@@ -1234,6 +1349,7 @@ async function runExtraction(file, { append = false } = {}) {
         if (lastEntry) {
           scoreCount++;
           lastEntry.count++;
+          seen(lastEntry, ts, thumb, true);
           // 멈춰 있는 화면이 가장 믿을 만하므로 그 화면을 대표로 삼는다
           if (!lastEntry.steady) {
             if (lastEntry.timestamp !== lastShot.timestamp) useShot(lastEntry, lastShot);
@@ -1245,6 +1361,7 @@ async function runExtraction(file, { append = false } = {}) {
       refThumb = thumb;
       const gray = reader.capture();
       const info = analyze(gray, detW, detH, brightness);
+      const before = lastEntry;
       lastEntry = null;
       if (!info.isScore) continue;
 
@@ -1261,13 +1378,14 @@ async function runExtraction(file, { append = false } = {}) {
       }
       const shot = { timestamp: ts, sig: info.sig, ghost: g, paper: info.paper, content: info.content, dark: info.dark };
       if (!best) {
-        best = { canvas: reader.copy(), count: 1, first: ts, ...shot };
+        best = { canvas: reader.copy(), count: 1, first: ts, runs: [], ...shot };
         entries.push(best);
       } else {
         best.count++;
         // 같은 페이지라면 더 깨끗한(덜 겹친) 프레임으로 교체
         if (!best.steady && g < best.ghost - REPLACE_MARGIN) useShot(best, shot);
       }
+      seen(best, ts, thumb, best === before);
       lastEntry = best;
       lastShot = shot;
     }
@@ -1290,6 +1408,21 @@ async function runExtraction(file, { append = false } = {}) {
         (dropped ? `, 넘어가는 중에 찍힌 화면 ${dropped}개 제외)` : ")")
     );
 
+    // 지나가는 진행 표시 지우기 (움직이는 표시가 한 번이라도 보인 영상만)
+    const marked = !moving && kept.some((e) => e.varied) ? kept : [];
+    let cleaned = 0;
+    for (let k = 0; k < marked.length && !extraction.stop; k++) {
+      if (!k) addLog("진행 표시를 지우는 중...");
+      setProgress((k + 1) / marked.length);
+      await new Promise((r) => setTimeout(r, 0));
+      try {
+        if (await cleanEntry(video, reader, marked[k], { sameThresh, brightness, interval })) cleaned++;
+      } catch (e) {
+        console.error(e); // 못 지운 페이지는 원래 화면 그대로 둔다
+      }
+    }
+    if (cleaned) addLog(`진행 표시를 지운 페이지 ${cleaned}개`);
+
     if (kept.length === 0) {
       addLog("⚠️ 악보 화면을 찾지 못했습니다. '세부 설정'에서 악보 종이 비율을 낮춰 다시 시도해보세요.");
       return;
@@ -1304,7 +1437,7 @@ async function runExtraction(file, { append = false } = {}) {
     );
     state.source = file;
     state.duration = duration;
-    state.frames = kept.map(({ count, steady, ...f }) => ({ ...f, selected: true }));
+    state.frames = kept.map(({ count, steady, runs, varied, lastThumb, ...f }) => ({ ...f, selected: true }));
     state.appliedCrop = null;
     state.individualCrops = {};
     showResults();
@@ -1430,6 +1563,18 @@ function bindEvents() {
     drawCropPreview();
     renderCropStatus();
     renderGrid();
+  });
+
+  // 진행 표시를 지운 악보 ↔ 원래 화면
+  $("#cleanMarks").addEventListener("change", async (e) => {
+    e.target.disabled = true;
+    try {
+      await swapCleaned();
+      drawCropPreview();
+      renderGrid();
+    } finally {
+      e.target.disabled = false;
+    }
   });
 
   // 전체 적용 / 초기화
