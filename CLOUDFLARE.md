@@ -22,7 +22,7 @@ GitHub Pages의 옛 주소(https://denny-hwang.github.io/Music_note_maker/)도 �
 
 - 새 주소는 그대로 열립니다. **무료 플랜에서는 옛 github.io 주소가 바로 닫힙니다.** 단원들에게 새 주소를 먼저 알립니다.
 - 도우미를 내려받는 저장소 링크(웹앱 안내, README)는 저장소 권한이 있는 사람만 열 수 있습니다.
-- 맥에 설치한 도우미는 계속 돌지만, 새 버전을 받는 `git pull`에는 GitHub 로그인이 필요합니다. 맥에서 미리 확인합니다.
+- 맥에 설치한 도우미는 계속 돌지만, 새 버전을 받는 `git pull`에는 GitHub 로그인이 필요합니다. 비공개로 바꾼 뒤 맥에서 아래를 실행해 이름과 비밀번호를 묻지 않고 한 줄이 나오면 됩니다. 공개인 동안에는 로그인이 없어도 되므로 미리 확인할 수 없습니다.
 
   ```bash
   cd ~/music_note_maker && git ls-remote origin main
