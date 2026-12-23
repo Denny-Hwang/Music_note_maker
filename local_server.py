@@ -9,6 +9,8 @@ Open Video Downloader / ytDownloader 같은 데스크톱 앱처럼, 내 PC에서
 
 - 웹앱(docs/)을 같은 주소에서 함께 서빙하므로, 링크 입력 → 추출이 한 화면에서 끝난다.
 - GitHub Pages에 배포된 웹앱도 이 도우미가 켜져 있으면 자동으로 감지해 사용한다.
+- 폰에서 쓰려면 mac_setup.py 로 맥에 설치한다. 도우미는 그대로 127.0.0.1 에만 열려 있고,
+  Tailscale Serve 가 내 기기에서 온 요청만 넘겨준다 (--allow-host, --allow-user).
 - 표준 라이브러리 + yt-dlp 만 필요하다 (streamlit/opencv 불필요).
 """
 
@@ -35,6 +37,12 @@ APP_ID = "music-note-maker"
 DEFAULT_PORT = 8765
 DOCS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "docs")
 JOB_TTL_SEC = 30 * 60  # 완료 후 가져가지 않은 영상은 30분 뒤 삭제
+# Tailscale Serve 를 거쳐 온 요청에 붙는 헤더. Host 가 무엇이든 이것이 있으면 바깥에서 온 것이다
+PROXY_HEADERS = ("X-Forwarded-For", "Tailscale-User-Login", "Tailscale-Funnel-Request")
+MAX_ACTIVE = 3         # 한꺼번에 받는 영상 수
+SWEEP_SEC = 60
+
+mimetypes.add_type("application/manifest+json", ".webmanifest")
 
 _YOUTUBE_HOSTS = {
     "youtube.com",
@@ -113,6 +121,10 @@ class JobStore:
         threading.Thread(target=self._run, args=(job,), daemon=True).start()
         return job
 
+    def active(self) -> int:
+        with self._lock:
+            return sum(j.status == "downloading" for j in self._jobs.values())
+
     def _run(self, job: Job):
         def on_progress(ratio, phase):
             # 다운로드 재시도 시 진행률이 뒤로 가지 않도록 phase 와 무관하게 그대로 반영
@@ -159,6 +171,10 @@ class JobStore:
         for jid in old:
             self.remove(jid)
 
+    def empty(self) -> bool:
+        with self._lock:
+            return not self._jobs
+
     def cleanup_all(self):
         with self._lock:
             ids = list(self._jobs)
@@ -166,17 +182,39 @@ class JobStore:
             self.remove(jid)
 
 
+def normalize_host(value: str) -> str:
+    """'https://name.ts.net:443/' → 'name.ts.net' (브라우저가 보내는 Host 와 같은 모양)."""
+    host = value.strip().lower()
+    host = host.split("://", 1)[-1].split("/", 1)[0]
+    return host.removesuffix(":443")
+
+
 class Handler(SimpleHTTPRequestHandler):
     server_version = "ScoreHelper/1.0"
     store: JobStore
     allowed_origins: set[str]
     allowed_hosts: set[str]
+    tailnet_hosts: set[str] = set()
+    allowed_users: set[str] = set()
 
-    # ── 보안: 로컬 전용 ──
+    # ── 보안: 이 컴퓨터와, 허용한 Tailscale 주소만 ──
+    def _tailnet_ok(self) -> bool:
+        """Tailscale Serve 가 붙인 로그인 이름으로 내 기기인지 확인한다.
+
+        Serve 는 바깥에서 온 같은 이름의 헤더를 지우고 자기가 확인한 값만 넣는다. 인터넷에 공개하는
+        Funnel 요청에는 이 헤더가 없으므로, 실수로 공개해도 여기서 막힌다.
+        """
+        user = (self.headers.get("Tailscale-User-Login") or "").strip().lower()
+        return bool(user) and (not self.allowed_users or user in self.allowed_users)
+
     def _guard(self) -> bool:
         """Host(DNS rebinding 방지)와 Origin(허용된 페이지만) 검사."""
         host = (self.headers.get("Host") or "").lower()
-        if host not in self.allowed_hosts:
+        if host in self.tailnet_hosts or any(h in self.headers for h in PROXY_HEADERS):
+            if not self._tailnet_ok():
+                self.send_error(HTTPStatus.FORBIDDEN, "Not allowed")
+                return False
+        elif host not in self.allowed_hosts:
             self.send_error(HTTPStatus.FORBIDDEN, "Invalid Host")
             return False
         origin = self.headers.get("Origin")
@@ -235,7 +273,12 @@ class Handler(SimpleHTTPRequestHandler):
             import yt_dlp
 
             return self._json(
-                {"ok": True, "app": APP_ID, "ytdlp": yt_dlp.version.__version__}
+                {
+                    "ok": True,
+                    "app": APP_ID,
+                    "ytdlp": yt_dlp.version.__version__,
+                    "js": bool(ytdl.find_js_runtimes()),
+                }
             )
         if path.startswith("/api/jobs/"):
             parts = path.strip("/").split("/")  # api, jobs, <id>[, file]
@@ -264,6 +307,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"error": "잘못된 요청입니다."}, 400)
         if not is_youtube_url(url):
             return self._json({"error": "유효한 YouTube 링크가 아닙니다."}, 400)
+        if self.store.active() >= MAX_ACTIVE:
+            return self._json({"error": "다른 영상을 받는 중입니다. 잠시 뒤에 다시 시도해주세요."}, 429)
         max_height = min(max(max_height, 144), 2160)
         job = self.store.start(url, max_height)
         self._json(job.to_dict(), 202)
@@ -293,8 +338,8 @@ class Handler(SimpleHTTPRequestHandler):
                 shutil.copyfileobj(f, self.wfile, 1024 * 1024)
         except (BrokenPipeError, ConnectionResetError):
             return
-        # 브라우저로 넘긴 뒤에는 임시 파일을 바로 지운다
-        self.store.remove(job.id)
+        # 폰은 받다가 끊길 수 있으므로 여기서 지우지 않는다. 웹앱이 다 받은 뒤 DELETE 로 지우고,
+        # 그러지 못한 파일은 sweep 이 지운다
 
 
 def build_server(
@@ -302,6 +347,8 @@ def build_server(
     allow_origins: list[str] | None = None,
     cookies_from_browser: str | None = None,
     proxy: str | None = None,
+    allow_hosts: list[str] | None = None,
+    allow_users: list[str] | None = None,
 ) -> ThreadingHTTPServer:
     store = JobStore(cookies_from_browser, proxy)
     handler = partial(Handler, directory=DOCS_DIR)
@@ -311,8 +358,25 @@ def build_server(
     Handler.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
     origins.update(o.strip().rstrip("/").lower() for o in (allow_origins or []) if o.strip())
+    Handler.tailnet_hosts = {normalize_host(h) for h in (allow_hosts or []) if h.strip()}
+    Handler.allowed_users = {u.strip().lower() for u in (allow_users or []) if u.strip()}
+    origins.update(f"https://{h}" for h in Handler.tailnet_hosts)
     Handler.allowed_origins = origins
     return httpd
+
+
+def housekeeping(httpd: ThreadingHTTPServer, store: JobStore, restart_hours: float):
+    """남은 영상을 지우고, restart_hours 가 지나면 쉬는 틈에 끝낸다.
+
+    늘 켜 두는 설치에서는 launchd 가 곧바로 다시 켜고, 그때 run_local.sh 가 yt-dlp 를 갱신한다.
+    """
+    started = time.time()
+    while True:
+        time.sleep(SWEEP_SEC)
+        store.sweep()
+        if restart_hours and time.time() - started > restart_hours * 3600 and store.empty():
+            httpd.shutdown()
+            return
 
 
 def main():
@@ -330,6 +394,26 @@ def main():
         help="로그인이 필요한 영상용: chrome / edge / firefox / safari 등의 쿠키 사용",
     )
     ap.add_argument("--no-browser", action="store_true", help="브라우저를 자동으로 열지 않음")
+    ap.add_argument(
+        "--allow-host",
+        action="append",
+        default=[],
+        metavar="NAME.ts.net[:PORT]",
+        help="Tailscale Serve 로 폰에서 여는 주소 (여러 번 지정 가능)",
+    )
+    ap.add_argument(
+        "--allow-user",
+        action="append",
+        default=[],
+        metavar="LOGIN",
+        help="--allow-host 주소를 쓸 수 있는 Tailscale 로그인. 없으면 내 tailnet 의 모든 사용자",
+    )
+    ap.add_argument(
+        "--restart-hours",
+        type=float,
+        default=0,
+        help="이 시간이 지나면 쉬는 틈에 종료 (자동으로 다시 켜지는 설치에서 yt-dlp 갱신용)",
+    )
     args = ap.parse_args()
 
     httpd = build_server(
@@ -337,10 +421,19 @@ def main():
         args.allow_origin,
         args.cookies_from_browser,
         os.environ.get("YTDLP_PROXY") or None,
+        args.allow_host,
+        args.allow_user,
     )
+    threading.Thread(
+        target=housekeeping, args=(httpd, Handler.store, args.restart_hours), daemon=True
+    ).start()
     url = f"http://127.0.0.1:{httpd.server_address[1]}/"
     print("🎵 합창 악보 추출기 - 로컬 도우미 실행 중")
     print(f"   웹앱 주소: {url}")
+    for h in sorted(Handler.tailnet_hosts):
+        print(f"   폰에서: https://{h}/")
+    if not ytdl.find_js_runtimes():
+        print("   ⚠️ deno 나 node 22 이상이 없어 일부 YouTube 영상을 받지 못할 수 있습니다.")
     print("   종료하려면 Ctrl+C 를 누르세요.")
     if not args.no_browser:
         threading.Timer(0.6, webbrowser.open, args=(url,)).start()

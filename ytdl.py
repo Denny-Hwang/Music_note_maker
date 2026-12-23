@@ -6,6 +6,7 @@ Streamlit 앱(app.py)과 로컬 도우미 서버(local_server.py)가 함께 사�
 
 import os
 import re
+import shutil
 
 _YOUTUBE_RE = re.compile(
     r"(?:youtube\.com/(?:watch\?v=|embed/|shorts/|live/)|youtu\.be/)[\w\-]+",
@@ -65,6 +66,17 @@ def _resolve_downloaded_path(dst_dir: str, prepared: str) -> str:
     return max(candidates, key=os.path.getsize)
 
 
+def find_js_runtimes() -> dict:
+    """yt-dlp 가 YouTube 를 풀 때 쓰는 JavaScript 실행기(deno 또는 node 22 이상)를 찾는다.
+
+    로그인할 때 자동으로 켜진 도우미는 PATH 가 짧아 못 찾는 일이 많으므로 흔한 설치 위치도 본다.
+    """
+    extra = ["/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.deno/bin")]
+    path = os.pathsep.join([os.environ.get("PATH", ""), *extra])
+    found = {name: shutil.which(name, path=path) for name in ("deno", "node")}
+    return {name: {"path": p} for name, p in found.items() if p}
+
+
 def download_youtube_video(
     url: str,
     dst_dir: str,
@@ -119,6 +131,9 @@ def download_youtube_video(
         "retries": 3,
         "socket_timeout": 30,
     }
+    runtimes = find_js_runtimes()
+    if runtimes:
+        base_opts["js_runtimes"] = runtimes
     if cookiefile:
         base_opts["cookiefile"] = cookiefile
     if cookiesfrombrowser:
