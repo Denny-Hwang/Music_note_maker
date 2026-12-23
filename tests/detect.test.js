@@ -102,3 +102,9 @@ test("여백 자동 맞춤 영역은 악보를 모두 담고 여백은 뺀다", 
   assert.ok(c.right > 0.92 && c.right < 0.95);
   assert.ok(c.top > 0.08 && c.top < 0.12);
 });
+
+test("세로 악보 한 쪽이 작게 나와 오선이 붙어 보여도 악보로 본다", () => {
+  const p = page();
+  for (let k = 0; k < 24; k++) for (let l = 0; l < 5; l++) p.rect(300, 12 + k * 22 + Math.floor(l * 2), 360, 1, 110);
+  assert.ok(analyze(p.px, W, H, 0.2).isScore);
+});

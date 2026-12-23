@@ -115,11 +115,12 @@
         const s = lines[j].y - lines[i].y;
         if (s < 2.5) continue;
         if (s > maxGap) break;
-        const tol = Math.max(1, s * 0.2);
+        const tol = Math.max(1.2, s * 0.2);
         const picked = [i, j];
         let k = j + 1;
         while (picked.length < 5 && k < lines.length) {
-          const want = lines[i].y + s * picked.length;
+          // 줄 위치는 1px 단위로 흔들리므로 바로 앞 줄에서 한 칸씩 재어 오차가 쌓이지 않게 한다
+          const want = lines[picked[picked.length - 1]].y + s;
           if (lines[k].y > want + tol) break;
           if (Math.abs(lines[k].y - want) <= tol) picked.push(k);
           k++;
@@ -144,6 +145,37 @@
       } else i++;
     }
     return staves;
+  }
+
+  // 세로 악보 한 쪽이 통째로 작게 나오면 다섯 줄이 서로 붙어 하나씩 가려지지 않는다.
+  // 그때는 양 끝이 나란한 긴 줄이 아주 많은지로 대신 판단한다
+  const DENSE_LINES = 12;
+  function denseBlock(lines, w) {
+    const long = lines.filter((l) => l.len >= w * 0.2);
+    let best = [];
+    for (const a of long) {
+      const same = long.filter((l) => Math.abs(l.x1 - a.x1) <= w * 0.03 && Math.abs(l.x2 - a.x2) <= w * 0.03);
+      if (same.length > best.length) best = same;
+    }
+    if (best.length < DENSE_LINES) return null;
+    return {
+      top: best[0].y,
+      bottom: best[best.length - 1].y,
+      x1: Math.min(...best.map((l) => l.x1)),
+      x2: Math.max(...best.map((l) => l.x2)),
+    };
+  }
+
+  // 찾은 가로줄(mask 2)의 평균 밝기
+  function lineLevel(gray, mask) {
+    let sum = 0;
+    let n = 0;
+    for (let i = 0; i < mask.length; i++)
+      if (mask[i] === 2) {
+        sum += gray[i];
+        n++;
+      }
+    return n ? sum / n : 0;
   }
 
   function medianIn(gray, w, box) {
@@ -281,15 +313,19 @@
     const maskFor = inkMasks(gray, w, h);
     for (const dir of [1, -1]) {
       const mask = maskFor(dir);
-      const staves = findStaves(findLines(mask, w, h), h);
-      if (!staves.length) continue;
-      const box = {
-        top: staves[0].top,
-        bottom: staves[staves.length - 1].bottom,
-        x1: Math.min(...staves.map((s) => s.x1)),
-        x2: Math.max(...staves.map((s) => s.x2)),
-      };
+      const lines = findLines(mask, w, h);
+      const staves = findStaves(lines, h);
+      const box = staves.length
+        ? {
+            top: staves[0].top,
+            bottom: staves[staves.length - 1].bottom,
+            x1: Math.min(...staves.map((s) => s.x1)),
+            x2: Math.max(...staves.map((s) => s.x2)),
+          }
+        : denseBlock(lines, w);
+      if (!box) continue;
       const paper = medianIn(gray, w, box);
+      if ((paper - lineLevel(gray, mask)) * dir < INK_C) continue; // 줄 사이 빈칸을 줄로 잘못 본 경우
       let same = 0;
       for (let i = 0; i < gray.length; i++) if (Math.abs(gray[i] - paper) <= PAPER_TOL) same++;
       const paperRatio = same / gray.length;
